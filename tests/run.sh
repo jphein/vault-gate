@@ -352,6 +352,10 @@ l=$(led bash "$R/bw-wrapper.sh" --session "hunter2-session-token" --raw get item
 [[ "$l" == *"verb=get obj=item item=$sha "* ]] && ! grep -q "hunter2" <<<"$l" && ok "wrapper ledger: --session <v> skipped as a unit, --raw and a trailing option ignored" || bad "wrapper ledger session opt: $l"
 l=$(led bash "$R/bw-wrapper.sh" --session=hunter2-inline-token status)
 [[ "$l" == *"verb=status obj=- item=-"* ]] && ! grep -q "hunter2" <<<"$l" && ok "wrapper ledger: --session=<v> skipped, status still named" || bad "wrapper ledger session= opt: $l"
+printf '#!/bin/sh\necho "real-cli-ran $#"\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/.npm-global/bin/bw"
+out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$R/bw-wrapper.sh" --session "hunter2-session-token" --raw get item "fixture item name" --nointeraction 2>&1)
+[ "$out" = "real-cli-ran 7" ] && ok "wrapper ledger: the CLI still execs with all 7 arguments after the option forms" || bad "wrapper ledger exec after opts: $out"
+printf '#!/bin/sh\necho real-cli-ran\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/.npm-global/bin/bw"
 out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$R/bw-wrapper.sh" get password 2>&1); [ "$out" = real-cli-ran ] && ok "wrapper ledger: the CLI still execs after a no-item get" || bad "wrapper ledger exec: $out"
 # a sha256sum that fails: item becomes -, the CLI still runs
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/sha256sum"; chmod +x "$T/bin/sha256sum"
