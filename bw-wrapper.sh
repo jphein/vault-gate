@@ -47,7 +47,8 @@ fi
 
 # Caller ledger (money c81d2860, 2026-11-28): one line per CLI call so the busiest consumers can be named
 # (the 11/27 sampler saw 349 password reads in 2 h and no caller). Nothing from any command line is copied:
-# the verb and the object are written only when they are on the allowlists below (anything else is "other",
+# the verb and the object (the first positional words, the CLI's global options skipped wherever they sit) are
+# written only when they are on the allowlists below (anything else is "other",
 # so `unlock <password>` or a stray positional secret never lands here), the item NAME only as a sha256
 # prefix, and the parent only as the basename of /proc/PPID/exe (never argv, which `exec -a` forges, nor comm,
 # which prctl sets). The write goes only into a missing path or an owned regular non-symlink file (a FIFO,
@@ -57,21 +58,33 @@ fi
 if [ "${VAULT_CALL_LEDGER:-1}" != 0 ]; then
     __rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     __verb=other; __obj=-; __item=-; __parent=-
-    case "${1:-}" in
-        get|list|create|edit|delete|restore|status|sync|generate|encode|move|share|confirm|send|serve|completion|--version|-v|help|--help) __verb="$1" ;;
+    # positional words only: the CLI's global options may sit anywhere (`bw --nointeraction get password <id>` is the
+    # palace needle loader's shape), and a --session value is skipped as a unit, never read
+    __a1=; __a2=; __a3=; __n=0; __skip=0
+    for __w in "$@"; do
+        if [ "$__skip" = 1 ]; then __skip=0; continue; fi
+        case "$__w" in
+            --session) __skip=1; continue ;;
+            --session=*|--nointeraction|--raw|--pretty|--quiet|--cleanexit|--response) continue ;;
+        esac
+        __n=$((__n + 1))
+        case "$__n" in 1) __a1=$__w ;; 2) __a2=$__w ;; 3) __a3=$__w; break ;; esac
+    done
+    case "$__a1" in
+        get|list|create|edit|delete|restore|status|sync|generate|encode|move|share|confirm|send|serve|completion|--version|-v|help|--help) __verb="$__a1" ;;
     esac
     case "$__verb" in
         get|list|create|edit|delete|restore|move|share)
-            case "${2:-}" in
-                item|items|username|password|uri|totp|notes|exposed|attachment|folder|folders|collection|collections|organization|organizations|org-collection|org-collections|org-members|template|fingerprint|send|sends) __obj="$2" ;;
+            case "$__a2" in
+                item|items|username|password|uri|totp|notes|exposed|attachment|folder|folders|collection|collections|organization|organizations|org-collection|org-collections|org-members|template|fingerprint|send|sends) __obj="$__a2" ;;
                 "") __obj=- ;;
                 *) __obj=other ;;
             esac ;;
     esac
     case "$__verb" in
         get|edit|delete|restore)
-            if [ -n "${3:-}" ]; then
-                __item=$( { printf '%s' "$3" | sha256sum | cut -c1-12; } 2>/dev/null ) || __item=-
+            if [ -n "$__a3" ]; then
+                __item=$( { printf '%s' "$__a3" | sha256sum | cut -c1-12; } 2>/dev/null ) || __item=-
                 case "$__item" in *[!0-9a-f]*|"") __item=- ;; esac
             fi ;;
     esac
