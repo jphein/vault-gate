@@ -55,14 +55,22 @@ if [ "$state" = in ]; then
   else
     C=b""w
     ENTRY="${VAULT_CLI_ENTRY:-$HOME/.npm-global/bin/$C}"
-    st=$(BW_SESSION="$tok" timeout "${CHECK_STATUS_WAIT:-30}" "$ENTRY" --nointeraction status </dev/null 2>/dev/null |
-         python3 -I -c '
+    # The CLI's own exit decides first (Sen r1 7282507550): its output goes into a variable, and only a clean exit
+    # (rc 0; never timeout's 124/137) gets parsed. A CLI that prints unlocked JSON and then fails or hangs is unknown.
+    out=$(BW_SESSION="$tok" timeout -k 5 "${CHECK_STATUS_WAIT:-30}" "$ENTRY" --nointeraction status </dev/null 2>/dev/null)
+    rc=$?
+    if [ "$rc" != 0 ]; then
+      st="exit $rc"
+    else
+      st=$(printf '%s' "$out" | python3 -I -c '
 import json, sys
 try:
     s = json.load(sys.stdin).get("status")
 except Exception:
     s = None
 print(s if s in ("unlocked", "locked", "unauthenticated") else "unknown")' 2>/dev/null) || st=unknown
+    fi
+    unset out
     case "$st" in
       unlocked) vault="vault unlocked" ;;
       locked)   vault="vault locked (cached session rejected)" ;;
