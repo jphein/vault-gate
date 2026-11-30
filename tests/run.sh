@@ -337,10 +337,14 @@ GOOD_SESSION="good-session-0123456789"
 mkstatus() { rm -f "$CL/bin/cli"; cat > "$CL/bin/cli" <<EOF
 #!/bin/sh
 # Wrapper: pinned node
-echo "args=\$* session=\${BW_SESSION:+set}" >> "$CL/status.log"
+echo "args=\$* session=\${BW_SESSION:+set} stdin=\$(readlink /proc/\$\$/fd/0)" >> "$CL/status.log"
 [ -n "\${FAKE_STATUS_RC:-}" ] && exit "\$FAKE_STATUS_RC"
 if [ -n "\${FAKE_STATUS:-}" ]; then s="\$FAKE_STATUS"; elif [ "\${BW_SESSION:-}" = "$GOOD_SESSION" ]; then s=unlocked; else s=locked; fi
 printf '{"serverUrl":"https://vault.example","userEmail":"person@example.org","userId":"u-1","status":"%s"}\n' "\$s"
+# round 2 (Sen 07:10): valid JSON first, THEN a failure or a hang; neither may read as the printed status
+[ -n "\${FAKE_AFTER_RC:-}" ] && exit "\$FAKE_AFTER_RC"
+[ -n "\${FAKE_AFTER_HANG:-}" ] && sleep "\$FAKE_AFTER_HANG"
+exit 0
 EOF
   chmod +x "$CL/bin/cli"; }
 mkdir -p "$CL/kr/bin"; printf '#!/bin/sh\necho "$*" >> "%s/kr.log"\n[ -n "${FAKE_KEYRING:-}" ] && printf "%%s" "$FAKE_KEYRING"\n[ -n "${FAKE_KEYRING:-}" ]\n' "$CL" > "$CL/kr/bin/secret-tool"; chmod +x "$CL/kr/bin/secret-tool"
@@ -353,14 +357,19 @@ printf '%s' "$GOOD_SESSION" > "$CL/run/bw-session-token"; : > "$CL/status.log"; 
 l=$(csv env); s1=$(date +%s)
 [[ "$l" == "CHECK vault-cli-state ok · "*"vault unlocked"* ]] && [[ "$l" == *"CLI entry wrapped by cli-lock"* ]] && ! grep -q 'entry locked' <<<"$l" \
   && ok "CHECK vault lock: a cached session the CLI accepts → vault unlocked" || bad "CHECK good session: $l"
-grep -q -- '--nointeraction' "$CL/status.log" && grep -q 'status' "$CL/status.log" && grep -q 'session=set' "$CL/status.log" \
-  && ! grep -q "$GOOD_SESSION" "$CL/status.log" && ok "CHECK vault lock: one status call, --nointeraction, the session in the env, never in argv" || bad "CHECK call shape: $(cat "$CL/status.log")"
+[ "$(grep -c . "$CL/status.log")" = 1 ] && grep -qx 'args=--nointeraction status session=set stdin=/dev/null' "$CL/status.log" \
+  && ! grep -q "$GOOD_SESSION" "$CL/status.log" && ok "CHECK vault lock: exactly one status call, --nointeraction, stdin /dev/null, the session in the env, never in argv" || bad "CHECK call shape: $(cat "$CL/status.log")"
 ! grep -q "$GOOD_SESSION\|person@example\|u-1\|vault.example" <<<"$l" && ! grep -q "$GOOD_SESSION\|person@example" "$CL/checks/vault-cli-state.line" \
   && ok "CHECK vault lock: the line carries no token, email, id or server" || bad "CHECK leak: $l"
 [ $((s1 - s0)) -le 5 ] && ok "CHECK vault lock: the status call does not wait on the check's own host lock ($((s1 - s0)) s)" || bad "CHECK self-deadlock: took $((s1 - s0)) s"
 printf 'stale-session-xyz-000000' > "$CL/run/bw-session-token"
 l=$(csv env); [[ "$l" == *"vault locked (cached session rejected)"* ]] && ok "CHECK vault lock: a cached session the CLI rejects → vault locked" || bad "CHECK stale session: $l"
 printf '%s' "$GOOD_SESSION" > "$CL/run/bw-session-token"
+l=$(csv env FAKE_AFTER_RC=1); [[ "$l" == *"vault lock state unknown"* ]] && ! grep -q 'vault unlocked\|vault locked' <<<"$l" \
+  && ok "CHECK vault lock: valid unlocked JSON then exit 1 → unknown (the CLI's exit is read, not the parser's)" || bad "CHECK json+rc1: $l"
+s0=$(date +%s); l=$(csv env FAKE_AFTER_HANG=8 CHECK_STATUS_WAIT=1); s1=$(date +%s)
+[[ "$l" == *"vault lock state unknown"* ]] && ! grep -q 'vault unlocked\|vault locked' <<<"$l" && [ $((s1 - s0)) -le 5 ] \
+  && ok "CHECK vault lock: valid unlocked JSON then a hang past CHECK_STATUS_WAIT → unknown, in $((s1 - s0)) s" || bad "CHECK json+hang: took $((s1 - s0)) s: $l"
 l=$(csv env FAKE_STATUS_RC=1); [[ "$l" == *"vault lock state unknown"* ]] && ! grep -q 'vault unlocked\|vault locked' <<<"$l" \
   && ok "CHECK vault lock: a failed status call → unknown, never locked or unlocked" || bad "CHECK failed call: $l"
 for odd in Unlocked 'unlocked ' unlocking; do
