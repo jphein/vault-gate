@@ -3,8 +3,15 @@
 #   fail  data.json holds only "stateVersion" (wiped by the lowdb race: logged out), or no active account (logged out
 #         some other way), or it cannot be read: every vault read fails until a re-login (vault-login.sh, in a window
 #         JP's hands are on)
-#   warn  logged in, but the entry is not locked (cli-lock.sh install); or the CLI held the lock past 30 s (unread)
-#   ok    an active account and a locked entry
+#   warn  logged in, but the CLI entry is not wrapped by cli-lock (cli-lock.sh install); or the CLI held the lock past
+#         30 s (unread)
+#   ok    an active account and a wrapped entry
+# Every logged-in line also names the VAULT's lock state (Sen 2026-11-30 06:50: "entry locked" was read as "vault
+# locked" at 06:46 and 06:49 while the cached session was valid): "vault unlocked" only when the cached session token
+# (keyring, then $XDG_RUNTIME_DIR/bw-session-token, as bw-wrapper.sh reads it) is present AND one status call with it
+# (--nointeraction, stdin closed, the token in the environment only) answers "unlocked"; "vault locked" with no
+# cached session or when the CLI answers "locked"; "vault lock state unknown" when the call fails or answers anything
+# else. Only the status word is read from the call's output; the token, email, id and server never reach the line.
 # Reads under the same host lock the CLI takes (never mid-write), and reads key NAMES and the presence of the active
 # account id only, never a value. A host with no CLI (a lane host) writes nothing.
 set -u
@@ -31,14 +38,47 @@ elif d.get("global_account_activeAccountId"): print("in")
 else: print("out")' "$DATA" 2>/dev/null || echo unreadable)
 fi
 flock -u 9 2>/dev/null
+exec 9>&-
+# The vault's lock state: only when logged in, and only after the host lock is released (the wrapped entry takes it)
+vault=""
+if [ "$state" = in ]; then
+  STORAGE=keyring
+  # shellcheck source=/dev/null
+  [ -f "$HOME/.config/vault-gate/config" ] && . "$HOME/.config/vault-gate/config"
+  tok=""
+  if [ "$STORAGE" = keyring ] && command -v secret-tool >/dev/null 2>&1; then
+    tok=$(timeout 5 secret-tool lookup service vault-gate account bw-session 2>/dev/null </dev/null || true)
+  fi
+  [ -z "$tok" ] && [ -f "$RT/bw-session-token" ] && tok=$(cat "$RT/bw-session-token" 2>/dev/null || true)
+  if [ -z "$tok" ]; then
+    vault="vault locked (no cached session)"
+  else
+    C=b""w
+    ENTRY="${VAULT_CLI_ENTRY:-$HOME/.npm-global/bin/$C}"
+    st=$(BW_SESSION="$tok" timeout "${CHECK_STATUS_WAIT:-30}" "$ENTRY" --nointeraction status </dev/null 2>/dev/null |
+         python3 -I -c '
+import json, sys
+try:
+    s = json.load(sys.stdin).get("status")
+except Exception:
+    s = None
+print(s if s in ("unlocked", "locked", "unauthenticated") else "unknown")' 2>/dev/null) || st=unknown
+    case "$st" in
+      unlocked) vault="vault unlocked" ;;
+      locked)   vault="vault locked (cached session rejected)" ;;
+      *)        vault="vault lock state unknown (the status call answered ${st:-nothing})" ;;
+    esac
+  fi
+  unset tok
+fi
 mt=$(stat -c %y "$DATA" 2>/dev/null | cut -c1-16)
 case "$state" in
   wiped)      line="CHECK vault-cli-state fail · $h: the vault CLI's state was wiped at $mt (data.json holds only stateVersion: logged out) · re-login with vault-login.sh in a window JP's hands are on" ;;
   out)        line="CHECK vault-cli-state fail · $h: the vault CLI has no active account (logged out) · re-login with vault-login.sh in a window JP's hands are on" ;;
   unreadable) line="CHECK vault-cli-state fail · $h: the vault CLI's data.json is unreadable · look at it before any vault read" ;;
   busy)       line="CHECK vault-cli-state warn · $h: a CLI held the host lock past ${CHECK_LOCK_WAIT:-30} s, state not read · read it next run" ;;
-  in) if [ "$lk" = 0 ]; then line="CHECK vault-cli-state ok · $h: logged in, entry locked · nothing to do"
-      else line="CHECK vault-cli-state warn · $h: logged in, but the CLI entry is not locked (a concurrent start can wipe it) · vault-gate cli-lock.sh install"; fi ;;
+  in) if [ "$lk" = 0 ]; then line="CHECK vault-cli-state ok · $h: logged in, $vault, CLI entry wrapped by cli-lock · nothing to do"
+      else line="CHECK vault-cli-state warn · $h: logged in, $vault, but the CLI entry is not wrapped by cli-lock (a concurrent start can wipe it) · vault-gate cli-lock.sh install"; fi ;;
 esac
 mkdir -p "$OUT"; tmp=$(mktemp "$OUT/.vault-cli-state.XXXXXX"); printf '%s\n' "$line" > "$tmp"; mv -fT "$tmp" "$OUT/vault-cli-state.line"
 printf '%s\n' "$line"

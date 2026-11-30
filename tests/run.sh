@@ -363,7 +363,9 @@ l=$(csv env); [[ "$l" == *"vault locked (cached session rejected)"* ]] && ok "CH
 printf '%s' "$GOOD_SESSION" > "$CL/run/bw-session-token"
 l=$(csv env FAKE_STATUS_RC=1); [[ "$l" == *"vault lock state unknown"* ]] && ! grep -q 'vault unlocked\|vault locked' <<<"$l" \
   && ok "CHECK vault lock: a failed status call → unknown, never locked or unlocked" || bad "CHECK failed call: $l"
-l=$(csv env FAKE_STATUS='unlocked","x":"y'); [[ "$l" == *"vault lock state unknown"* ]] && ok "CHECK vault lock: a status word off the allowlist → unknown" || bad "CHECK odd status: $l"
+for odd in Unlocked 'unlocked ' unlocking; do
+  l=$(csv env FAKE_STATUS="$odd"); [[ "$l" == *"vault lock state unknown"* ]] && ok "CHECK vault lock: a status word off the allowlist ('$odd') → unknown" || bad "CHECK odd status '$odd': $l"
+done
 l=$(csv env FAKE_STATUS=unauthenticated); [[ "$l" == *"vault lock state unknown"* || "$l" == *"not logged in"* ]] && ! grep -q 'vault unlocked' <<<"$l" \
   && ok "CHECK vault lock: unauthenticated is never read as unlocked" || bad "CHECK unauth: $l"
 rm -f "$CL/run/bw-session-token"; : > "$CL/kr.log"
