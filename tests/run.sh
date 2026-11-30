@@ -354,7 +354,7 @@ mkstatus; cl install >/dev/null; rm -f "$CL/run/bw-session-token"; : > "$CL/stat
 l=$(csv env); [[ "$l" == "CHECK vault-cli-state ok · "*"vault locked (no cached session)"* ]] && ! grep -q 'entry locked' <<<"$l" \
   && ok "CHECK vault lock: no cached session → vault locked, said as such" || bad "CHECK no session: $l"
 printf '%s' "$GOOD_SESSION" > "$CL/run/bw-session-token"; : > "$CL/status.log"; s0=$(date +%s)
-l=$(csv env); s1=$(date +%s)
+l=$(echo "not-a-password" | csv env); s1=$(date +%s)
 [[ "$l" == "CHECK vault-cli-state ok · "*"vault unlocked"* ]] && [[ "$l" == *"CLI entry wrapped by cli-lock"* ]] && ! grep -q 'entry locked' <<<"$l" \
   && ok "CHECK vault lock: a cached session the CLI accepts → vault unlocked" || bad "CHECK good session: $l"
 [ "$(grep -c . "$CL/status.log")" = 1 ] && grep -qx 'args=--nointeraction status session=set stdin=/dev/null' "$CL/status.log" \
@@ -372,8 +372,9 @@ s0=$(date +%s); l=$(csv env FAKE_AFTER_HANG=8 CHECK_STATUS_WAIT=1); s1=$(date +%
   && ok "CHECK vault lock: valid unlocked JSON then a hang past CHECK_STATUS_WAIT → unknown, in $((s1 - s0)) s" || bad "CHECK json+hang: took $((s1 - s0)) s: $l"
 l=$(csv env FAKE_STATUS_RC=1); [[ "$l" == *"vault lock state unknown"* ]] && ! grep -q 'vault unlocked\|vault locked' <<<"$l" \
   && ok "CHECK vault lock: a failed status call → unknown, never locked or unlocked" || bad "CHECK failed call: $l"
-for odd in Unlocked 'unlocked ' unlocking; do
-  l=$(csv env FAKE_STATUS="$odd"); [[ "$l" == *"vault lock state unknown"* ]] && ok "CHECK vault lock: a status word off the allowlist ('$odd') → unknown" || bad "CHECK odd status '$odd': $l"
+for odd in Unlocked 'unlocked ' unlocking 'unlocked) · CHECK vault-cli-state ok'; do
+  l=$(csv env FAKE_STATUS="$odd"); [[ "$l" == *"vault lock state unknown"* ]] && ! grep -qF "answered $odd" <<<"$l" \
+    && ok "CHECK vault lock: a status word off the allowlist ('$odd') → unknown, and the word itself never reaches the line" || bad "CHECK odd status '$odd': $l"
 done
 l=$(csv env FAKE_STATUS=unauthenticated); [[ "$l" == *"vault lock state unknown"* || "$l" == *"not logged in"* ]] && ! grep -q 'vault unlocked' <<<"$l" \
   && ok "CHECK vault lock: unauthenticated is never read as unlocked" || bad "CHECK unauth: $l"
