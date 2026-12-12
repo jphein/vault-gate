@@ -6,7 +6,9 @@
 # Contract: success replaces the cached token. Any failure, or a catchable interruption (INT, TERM, HUP) before the
 # rename, exits 1, writes nothing and leaves no temp file; an earlier cached token (from an earlier successful unlock)
 # stays as it was, since a mistyped password must not lock out every agent (xreview PR-A #1, r2 #1). SIGKILL or power
-# loss mid-write can leave a 0600 temp file in the private dir; nothing can promise more. The token is never echoed.
+# loss mid-write can leave a 0700 temp dir (with a 0600 file) in the private dir, and a process-group signal that
+# kills mkdir just after it created the temp dir leaves that dir empty; nothing can promise more. The token is never
+# echoed.
 set -u
 # Every ancestor of the runtime dir must be root's or ours, and writable by others only with the sticky bit: anyone
 # else who could write a parent could swap the checked dir for theirs between the check and the write (PR-A #2).
@@ -21,11 +23,15 @@ safe_ancestry() {
     p=$(dirname -- "$p")
   done
 }
-tmp="" owned=0 committed=0 pending=0
-cleanup() { [ "$owned" = 1 ] && [ "$committed" = 0 ] && rm -f -- "$tmp"; }   # only a file this run created (r3 #1)
+tmpd="" tmp="" owned=0 committed=0 pending=0
+cleanup() {                                             # only a dir this run created (r3 #1), and the file in it
+  [ "$owned" = 1 ] || return 0
+  [ "$committed" = 0 ] && rm -f -- "$tmp"
+  rmdir -- "$tmpd" 2>/dev/null; return 0
+}
 interrupted() {                                         # commit-aware: after the rename the truth is "cached" (r5 #1)
   trap - EXIT; unset out
-  if [ "$committed" = 1 ]; then echo "Interrupted, but the rename had already happened: the token IS cached."; exit 0; fi
+  if [ "$committed" = 1 ]; then cleanup; echo "Interrupted, but the rename had already happened: the token IS cached."; exit 0; fi
   cleanup; echo "Interrupted; the new token was NOT cached."; exit 1
 }
 trap cleanup EXIT
@@ -46,13 +52,15 @@ if [ $rc -eq 0 ] && [ -n "$out" ]; then
     unset out; echo "Unlock worked, but $RUNTIME_DIR is not a private directory of yours with a safe path; the new token was NOT cached."; exit 1
   fi
   # Critical section: a signal here only sets pending, so "created" and "owned" change together and the handler
-  # never sees a name this run did not create (r2 #1, r3 #1). set -C creates exclusively (O_EXCL: an existing file
-  # or symlink of that name fails and stays). VUI_TMP_SUFFIX is a test seam for a deterministic collision.
+  # never sees a name this run did not create (r2 #1, r3 #1). The name is claimed with mkdir, which fails on ANY
+  # existing object (file, FIFO, device, dir, live or dangling symlink) and opens nothing, so nothing can block it.
+  # noclobber (set -C) did not do this: bash opens an existing non-regular file such as a FIFO (vault-gate 23 r1 #1).
+  # The token file is then created inside that fresh 0700 dir, where no other name can exist. VUI_TMP_SUFFIX is a test
+  # seam for a deterministic collision.
+  umask 077
   trap 'pending=1' INT TERM HUP
-  tmp="$RUNTIME_DIR/.bw-session-token.${VUI_TMP_SUFFIX:-$$.$RANDOM$RANDOM}"
-  old_umask=$(umask); umask 077; set -C
-  if { : > "$tmp"; } 2>/dev/null; then owned=1; fi      # a builtin in THIS shell: no child to die mid-create (r4 #1)
-  set +C; umask "$old_umask"
+  tmpd="$RUNTIME_DIR/.bw-session-token.${VUI_TMP_SUFFIX:-$$.$RANDOM$RANDOM}"; tmp="$tmpd/token"
+  if mkdir -m 700 -- "$tmpd" 2>/dev/null; then owned=1; fi
   trap interrupted INT TERM HUP
   [ "$pending" = 1 ] && interrupted
   if [ "$owned" != 1 ]; then

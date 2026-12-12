@@ -42,17 +42,35 @@ for c in "bw:$t/nofail:1" "chmod:$t/fail-chmod:0" "mv:$t/fail-mv:0"; do
   [ "$rc" = 1 ] && [ "$(cat "$t/run/bw-session-token")" = earlier ] && [ -z "$(ls -A "$t/run" | grep -v '^bw-session-token$')" ] \
     && ! grep -qF "$SECRET" "$t/vu.out" || bad "a failing $what: rc=$rc cache=$(cat "$t/run/bw-session-token") left=$(ls -A "$t/run" | tr '\n' ' ')"
 done; ok "vault-unlock-inline: a failing bw, chmod or mv exits 1, keeps the earlier token, leaves no temp file, echoes nothing"
-# a name collision (r3 #2): the existing file is not this run's, so it survives the exit and any cleanup
-rm -f "$t/run"/.bw-session-token.*; printf 'not-ours' > "$t/run/.bw-session-token.fixed"
-script -qec "env HOME='$H' XDG_RUNTIME_DIR='$t/run' BW_FAIL=0 VUI_TMP_SUFFIX=fixed bash '$R/vault-unlock-inline.sh'" /dev/null > "$t/vu.out" 2>&1; rc=$?
-[ "$rc" = 1 ] && [ "$(cat "$t/run/.bw-session-token.fixed")" = not-ours ] && [ "$(cat "$t/run/bw-session-token")" = earlier ] \
-  && ok "vault-unlock-inline: a colliding temp name exits 1 and leaves the existing file alone" || bad "collision rc=$rc"
-sed -n '/^cleanup() {/p' "$R/vault-unlock-inline.sh" > "$t/cleanup.sh"
-( . "$t/cleanup.sh"; tmp="$t/run/.bw-session-token.fixed" owned=0 committed=0; cleanup )
-[ -s "$t/cleanup.sh" ] && [ "$(cat "$t/run/.bw-session-token.fixed")" = not-ours ] && ok "vault-unlock-inline: cleanup never removes a name this run did not create (owned=0)" || bad "cleanup removed a file it did not own"
-grep -q '  if { : > "$tmp"; } 2>/dev/null; then owned=1; fi' "$R/vault-unlock-inline.sh" && ! grep -q '(umask 077; set -C' "$R/vault-unlock-inline.sh" \
-  && ok "vault-unlock-inline: the exclusive create is a builtin in the parent shell, inside the deferred-signal section (structure check: no child exists to interrupt)" || bad "create runs in a subshell"
-rm -f "$t/run/.bw-session-token.fixed"
+# a name collision (r3 #2; vault-gate 23 r1 #1, #2): whatever already holds the temp name (a regular file, a FIFO with
+# a reader waiting, a symlink to a device or to a dir, a dangling symlink, a dir) is not this run's. Exit 1, the object
+# unchanged, the earlier token kept, nothing new left in the runtime dir, no token sent to a FIFO reader. Bounded: each
+# run is under timeout, and so is the FIFO reader.
+X="$t/run/.bw-session-token.fixed"; mkdir -p "$t/elsewhere"; rm -rf "$t/run"/.bw-session-token.*
+printf 'earlier' > "$t/run/bw-session-token"; chmod 600 "$t/run/bw-session-token"
+plant() { rm -rf "$X"; case "$1" in
+  regular) printf 'not-ours' > "$X" ;; fifo) mkfifo "$X" ;; devlink) ln -s /dev/null "$X" ;;
+  dirlink) ln -s "$t/elsewhere" "$X" ;; dangling) ln -s "$t/nowhere" "$X" ;; dir) mkdir "$X" ;; esac; }
+desc() { if [ -L "$X" ]; then echo "link:$(readlink "$X")"; elif [ -p "$X" ]; then echo fifo; elif [ -d "$X" ]; then echo "dir:$(ls -A "$X" | wc -l)"; else echo "file:$(cat "$X")"; fi; }
+for k in regular fifo devlink dirlink dangling dir; do
+  plant "$k"; before=$(desc); : > "$t/fifo.got"; rpid=""
+  if [ "$k" = fifo ]; then timeout 10 cat "$X" > "$t/fifo.got" 2>/dev/null & rpid=$!; fi
+  timeout 30 script -qec "env HOME='$H' XDG_RUNTIME_DIR='$t/run' BW_FAIL=0 VUI_TMP_SUFFIX=fixed bash '$R/vault-unlock-inline.sh'" /dev/null > "$t/vu.out" 2>&1; rc=$?
+  if [ -n "$rpid" ]; then kill "$rpid" 2>/dev/null; wait "$rpid" 2>/dev/null; fi
+  extra=$(ls -A "$t/run" | grep -v -e '^bw-session-token$' -e '^\.bw-session-token\.fixed$' | tr '\n' ' ')
+  [ "$rc" = 1 ] && [ "$(desc)" = "$before" ] && [ "$(cat "$t/run/bw-session-token")" = earlier ] && [ -z "$extra" ] \
+    && [ ! -s "$t/fifo.got" ] && [ -z "$(ls -A "$t/elsewhere")" ] && ! grep -qF "$SECRET" "$t/vu.out" \
+    && ok "vault-unlock-inline: a colliding temp name held by a $k: exit 1, the $k as it was, earlier token kept, nothing sent" \
+    || bad "collision ($k): rc=$rc before=$before after=$(desc) extra=$extra fifo-got=$(wc -c < "$t/fifo.got") cache=$( [ "$(cat "$t/run/bw-session-token")" = earlier ] && echo earlier || echo changed)"
+done
+rm -rf "$X"
+# cleanup touches only what this run made: owned=0 removes nothing; owned=1 removes its file and its emptied dir
+sed -n '/^cleanup() {/,/^}/p' "$R/vault-unlock-inline.sh" > "$t/cleanup.sh"
+mkdir "$X"; printf 'not-ours' > "$X/token"
+( . "$t/cleanup.sh"; tmpd="$X" tmp="$X/token" owned=0 committed=0; cleanup )
+[ -s "$t/cleanup.sh" ] && [ "$(cat "$X/token" 2>/dev/null)" = not-ours ] && ok "vault-unlock-inline: cleanup never removes a name this run did not create (owned=0)" || bad "cleanup removed what it did not own"
+( . "$t/cleanup.sh"; tmpd="$X" tmp="$X/token" owned=1 committed=0; cleanup )
+[ ! -e "$X" ] && ok "vault-unlock-inline: cleanup removes this run's temp file and its dir (owned=1, not committed)" || bad "cleanup left the owned temp"
 # an interruption mid-write (r2 #2): chmod blocks after the token is in the temp file; TERM reaches bash and chmod,
 # as a process-group signal would. Exit 1, no temp file left, the earlier token unchanged.
 mkdir -p "$t/block"; printf '#!/bin/sh
