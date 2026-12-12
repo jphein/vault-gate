@@ -71,6 +71,7 @@ mkdir "$X"; printf 'not-ours' > "$X/token"
 [ -s "$t/cleanup.sh" ] && [ "$(cat "$X/token" 2>/dev/null)" = not-ours ] && ok "vault-unlock-inline: cleanup never removes a name this run did not create (owned=0)" || bad "cleanup removed what it did not own"
 ( . "$t/cleanup.sh"; tmpd="$X" tmp="$X/token" owned=1 committed=0; cleanup )
 [ ! -e "$X" ] && ok "vault-unlock-inline: cleanup removes this run's temp file and its dir (owned=1, not committed)" || bad "cleanup left the owned temp"
+rm -rf "$X"
 # an interruption mid-write (r2 #2): chmod blocks after the token is in the temp file; TERM reaches bash and chmod,
 # as a process-group signal would. Exit 1, no temp file left, the earlier token unchanged.
 mkdir -p "$t/block"; printf '#!/bin/sh
