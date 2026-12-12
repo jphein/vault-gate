@@ -48,6 +48,8 @@ done; ok "vault-unlock-inline: a failing bw, chmod or mv exits 1, keeps the earl
 # run is under timeout, and so is the FIFO reader.
 X="$t/run/.bw-session-token.fixed"; mkdir -p "$t/elsewhere"; rm -rf "$t/run"/.bw-session-token.*
 printf 'earlier' > "$t/run/bw-session-token"; chmod 600 "$t/run/bw-session-token"
+# the cache as text, bounded: a FIFO renamed over it (the r1 #1 failure) must fail the case, never hang the suite
+cache() { local f="$t/run/bw-session-token"; if [ -L "$f" ] || [ ! -f "$f" ]; then echo "not-a-file"; else timeout 5 cat "$f"; fi; }
 plant() { rm -rf "$X"; case "$1" in
   regular) printf 'not-ours' > "$X" ;; fifo) mkfifo "$X" ;; devlink) ln -s /dev/null "$X" ;;
   dirlink) ln -s "$t/elsewhere" "$X" ;; dangling) ln -s "$t/nowhere" "$X" ;; dir) mkdir "$X" ;; esac; }
@@ -58,10 +60,10 @@ for k in regular fifo devlink dirlink dangling dir; do
   timeout 30 script -qec "env HOME='$H' XDG_RUNTIME_DIR='$t/run' BW_FAIL=0 VUI_TMP_SUFFIX=fixed bash '$R/vault-unlock-inline.sh'" /dev/null > "$t/vu.out" 2>&1; rc=$?
   if [ -n "$rpid" ]; then kill "$rpid" 2>/dev/null; wait "$rpid" 2>/dev/null; fi
   extra=$(ls -A "$t/run" | grep -v -e '^bw-session-token$' -e '^\.bw-session-token\.fixed$' | tr '\n' ' ')
-  [ "$rc" = 1 ] && [ "$(desc)" = "$before" ] && [ "$(cat "$t/run/bw-session-token")" = earlier ] && [ -z "$extra" ] \
+  [ "$rc" = 1 ] && [ "$(desc)" = "$before" ] && [ "$(cache)" = earlier ] && [ -z "$extra" ] \
     && [ ! -s "$t/fifo.got" ] && [ -z "$(ls -A "$t/elsewhere")" ] && ! grep -qF "$SECRET" "$t/vu.out" \
     && ok "vault-unlock-inline: a colliding temp name held by a $k: exit 1, the $k as it was, earlier token kept, nothing sent" \
-    || bad "collision ($k): rc=$rc before=$before after=$(desc) extra=$extra fifo-got=$(wc -c < "$t/fifo.got") cache=$( [ "$(cat "$t/run/bw-session-token")" = earlier ] && echo earlier || echo changed)"
+    || bad "collision ($k): rc=$rc before=$before after=$(desc) extra=$extra fifo-got=$(wc -c < "$t/fifo.got") cache=$( [ "$(cache)" = earlier ] && echo earlier || echo changed)"
 done
 rm -rf "$X"
 # cleanup touches only what this run made: owned=0 removes nothing; owned=1 removes its file and its emptied dir
