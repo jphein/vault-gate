@@ -253,9 +253,9 @@ s0=$(date +%s); E "$CL/bin/cli" get item >/dev/null < <(sleep 5); s1=$(date +%s)
 left=$(ls -A "$CL/run" | grep -v -x -e vault-cli.lock -e vault-cli.holder -e vault-cli-stub.told | tr '\n' ' ')
 [ -z "$left" ] && ok "e57631f: no file left behind in the runtime dir by a buffered call" || bad "left in run/: $left"
 # a call that waits out the lock says who holds it (pid and subcommand) and names the pipeline deadlock
-E "$CL/bin/cli" slow & hp=$!; sleep 0.5
-out=$(VAULT_CLI_LOCK_WAIT=1 E "$CL/bin/cli" get item 2>&1); rc=$?; wait $hp
-[ $rc = 75 ] && grep -q "held by pid $hp (slow)" <<<"$out" && grep -q 'pipeline' <<<"$out" \
+: > "$CL/order.log"; E "$CL/bin/cli" slow & bg=$!; sleep 0.5; hp=$(awk '$1 == "start" && $2 == "slow" {print $3}' "$CL/order.log")
+out=$(VAULT_CLI_LOCK_WAIT=1 E "$CL/bin/cli" get item 2>&1); rc=$?; wait $bg
+[ $rc = 75 ] && [ -n "$hp" ] && grep -q "held by pid $hp (slow)" <<<"$out" && grep -q 'pipeline' <<<"$out" \
   && ok "e57631f: exit 75 names the holder (pid, subcommand) and the pipeline deadlock" || bad "75 message: rc=$rc hp=$hp out=$out"
 cl remove >/dev/null 2>&1; mkentry; cl install >/dev/null
 cl remove >/dev/null && cl check >/dev/null; [ $? = 1 ] && ! grep -q 'cli-lock' "$CL/bin/cli" && ok "remove: the original entry is back" || bad "remove failed"

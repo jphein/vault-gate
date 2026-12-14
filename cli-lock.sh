@@ -8,7 +8,11 @@
 # familiar 2026-11-07 13:14:59 and 2026-11-17 20:31:13 (load 32, six timer jobs running the CLI at once).
 #
 # The entry every caller runs, ~/.npm-global/bin/<cli> (vault-gate, the wrapper, xreview, the timers), gets:
-#   1. a host-wide flock held for the CLI's whole life (the fd survives exec): wait VAULT_CLI_LOCK_WAIT (120 s), else 75.
+#   1. a host-wide flock held for the CLI's whole life (the fd survives exec): wait VAULT_CLI_LOCK_WAIT (120 s), else 75,
+#      naming the last holder's pid and subcommand. A stdin reader (encode, create, edit) fed by a pipe reads its input
+#      to EOF BEFORE taking the lock and gets it back through a FIFO (never a file): as a later pipeline stage it would
+#      otherwise hold the lock waiting for an earlier vault CLI stage that cannot run until it gets the lock (row
+#      e57631f, squire on katana 12-14). Every call still runs alone, so the data.json race below stays closed.
 #      Interactive unlock/login are exempt: a person at a password prompt would stall every caller. KNOWN LIMIT: they
 #      still read data.json when they start and write it when they finish, so a locked call at either moment can race
 #      them; guard 2 makes such a wipe loud at once.
@@ -23,15 +27,30 @@
 set -euo pipefail
 C=b""w
 ENTRY="${VAULT_CLI_ENTRY:-$HOME/.npm-global/bin/$C}"
-MARK="# vault-gate cli-lock v2 (row 89ba0555)"
+MARK="# vault-gate cli-lock v3 (rows 89ba0555, e57631f)"
 # POSIX sh only (the entry is /bin/sh). The data dir follows the CLI's own precedence after its bw-data case:
 # BITWARDENCLI_APPDATA_DIR, XDG_CONFIG_HOME, HOME.
 LINES='__vd="${BITWARDENCLI_APPDATA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/Bitwarden CLI}"
 __rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 case "${1:-}" in
   unlock|login) ;;
-  *) exec 9>>"$__rt/vault-cli.lock"
-     flock -w "${VAULT_CLI_LOCK_WAIT:-120}" 9 || { echo "vault CLI busy: another CLI process held $__rt/vault-cli.lock for ${VAULT_CLI_LOCK_WAIT:-120} s" >&2; exit 75; } ;;
+  *) __buf=
+     case "${1:-}" in encode|create|edit) [ -p /dev/stdin ] && __buf=1 ;; esac
+     # a stdin reader fed by a pipe reads it to EOF BEFORE the lock (row e57631f): else, as a later stage of a pipeline,
+     # it would hold the lock waiting for input an earlier vault CLI stage cannot produce until it gets the lock
+     if [ -n "$__buf" ]; then __in=$(cat; echo x); __in=${__in%x}; fi
+     exec 9>>"$__rt/vault-cli.lock"
+     if ! flock -w "${VAULT_CLI_LOCK_WAIT:-120}" 9; then
+       __h=; if read -r __hp __hc < "$__rt/vault-cli.holder" 2>/dev/null && [ -d "/proc/$__hp" ]; then __h=", held by pid $__hp ($__hc)"; fi
+       echo "vault CLI busy: another CLI process held $__rt/vault-cli.lock for ${VAULT_CLI_LOCK_WAIT:-120} s$__h. If that holder is a later stage of this pipeline waiting for input, this is the pipeline deadlock (row e57631f): the installed cli-lock may predate v3 (cli-lock.sh check)" >&2; exit 75
+     fi
+     printf "%s %s\n" "$$" "$(printf %s "${1%%=*}" | tr -cd a-z- | cut -c1-24)" > "$__rt/vault-cli.holder" 2>/dev/null
+     if [ -n "$__buf" ]; then
+       # handed back through a FIFO in the private runtime dir, never a file: the input may hold secrets (create item)
+       __fd=$(mktemp -d "$__rt/vault-cli-in.XXXXXX") && mkfifo -m 600 "$__fd/in" || { rm -rf "${__fd:-/nonexistent}"; echo "vault CLI: cannot hand the buffered input back: refusing" >&2; exit 75; }
+       ( exec 9>&-; printf %s "$__in" > "$__fd/in" ) &
+       exec 0<"$__fd/in"; rm -rf "$__fd"; __in=
+     fi ;;
 esac
 if [ -f "$__vd/data.json" ] && python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if list(d)==[\"stateVersion\"] else 1)" "$__vd/data.json" 2>/dev/null; then
   case "${1:-}" in
