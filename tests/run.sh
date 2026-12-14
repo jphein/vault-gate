@@ -208,6 +208,56 @@ s0=$(date +%s); E "$CL/bin/cli" status >/dev/null 2>&1; s1=$(date +%s); wait $gp
 printf '#!/bin/sh\necho "$*" >> "%s/raven.log"\n' "$CL" > "$CL/home/.local/bin/raven"
 printf '{"stateVersion":67,"global_account_activeAccountId":"x"}' > "$CL/data/data.json"; E "$CL/bin/cli" get item >/dev/null 2>&1
 [ ! -e "$CL/run/vault-cli-stub.told" ] && ok "stub guard: a healthy state clears the told-stamp (the next wipe mails again)" || bad "stub stamp not cleared"
+# row e57631f (Sen 12-14 13:25; squire on katana 13:1x): a pipeline of 2+ vault CLI calls deadlocked. The stage that took
+# the lock first (seen: the LAST, `create item`, waiting on its stdin) held it while the upstream stages sat in flock and
+# exited 75. A call that reads stdin (encode, create, edit) now reads a piped stdin to EOF BEFORE it takes the lock, so
+# the upstream stages take the lock first, in order; every call still runs alone. A fake CLI shaped like the real one:
+# get prints JSON, encode and create read stdin, slow holds the lock 3 s; each logs start and end.
+cl remove >/dev/null 2>&1
+mkpipe() { rm -f "$CL/bin/cli" "$CL/bin/cli.pre-cli-lock"; cat > "$CL/bin/cli" <<P
+#!/bin/sh
+# Wrapper: pinned node
+echo "start \$1 \$\$" >> "$CL/order.log"
+case "\$1" in
+  get) printf '{"name":"x"}\n' ;;
+  encode) base64 -w0 ;;
+  create) c=\$(cat); printf 'created:%s\n' "\$c" ;;
+  slow) sleep 3 ;;
+esac
+echo "end \$1 \$\$" >> "$CL/order.log"
+P
+chmod +x "$CL/bin/cli"; }
+mkpipe; rm -f "$CL/data/data.json"; cl install >/dev/null || bad "install on the pipe-shaped entry failed"
+want="created:$(printf '{"name":"x"}\n' | base64 -w0)"
+: > "$CL/order.log"; s0=$(date +%s)
+out=$( { sleep 1; VAULT_CLI_LOCK_WAIT=4 E "$CL/bin/cli" get template item; } | VAULT_CLI_LOCK_WAIT=4 E "$CL/bin/cli" encode | VAULT_CLI_LOCK_WAIT=4 E timeout 20 "$CL/bin/cli" create item 2>"$CL/pipe.err"); rc=$?; s1=$(date +%s)
+[ $rc = 0 ] && [ "$out" = "$want" ] && ! grep -q 'vault CLI busy' "$CL/pipe.err" && [ $((s1 - s0)) -le 4 ] \
+  && ok "e57631f: a pipeline get | encode | create whose downstream stages start first completes in order (no deadlock, no 75)" \
+  || bad "pipeline deadlock: rc=$rc took $((s1 - s0)) s out=$out err=$(tr '\n' ' ' < "$CL/pipe.err" | cut -c1-200) order=$(tr '\n' ' ' < "$CL/order.log")"
+o=$(cut -d' ' -f1,2 "$CL/order.log" | tr '\n' ' ')
+[ "$o" = "start get end get start encode end encode start create end create " ] \
+  && ok "e57631f: the pipeline's calls still run one at a time, upstream first" || bad "pipeline order: $o"
+# the input reaches the CLI byte for byte: trailing newlines kept, an empty input stays empty
+got=$(printf 'a\n\n' | E "$CL/bin/cli" encode); [ "$got" = "$(printf 'a\n\n' | base64 -w0)" ] \
+  && got2=$(printf '' | E "$CL/bin/cli" encode) && [ -z "$got2" ] \
+  && ok "e57631f: a buffered stdin reaches the CLI unchanged (trailing newlines kept; empty stays empty)" || bad "buffered bytes: got=$got got2=${got2:-}"
+# two concurrent piped encodes never overlap (the lock still serializes them)
+: > "$CL/order.log"; { sleep 0.2; echo one; } | E "$CL/bin/cli" encode >/dev/null & { sleep 0.2; echo two; } | E "$CL/bin/cli" encode >/dev/null & wait
+o=$(cut -d' ' -f1 "$CL/order.log" | tr '\n' ' ')
+[ "$o" = "start end start end " ] && ok "e57631f: two concurrent piped encodes still run one at a time" || bad "concurrent encodes: $(tr '\n' ' ' < "$CL/order.log")"
+# a command that does not read stdin never waits for a pipe's EOF (a caller holding stdin open is not stalled)
+# (timed alone: a shell waits for every member of a pipeline, so the stdin comes from a process substitution)
+s0=$(date +%s); E "$CL/bin/cli" get item >/dev/null < <(sleep 5); s1=$(date +%s)
+[ $((s1 - s0)) -le 1 ] && ok "e57631f: get with a piped stdin that stays open runs at once (only stdin readers buffer)" || bad "get waited on stdin: $((s1 - s0)) s"
+# the buffered input never touches a file: nothing is left in the runtime dir but the lock and the holder note
+left=$(ls -A "$CL/run" | grep -v -x -e vault-cli.lock -e vault-cli.holder -e vault-cli-stub.told | tr '\n' ' ')
+[ -z "$left" ] && ok "e57631f: no file left behind in the runtime dir by a buffered call" || bad "left in run/: $left"
+# a call that waits out the lock says who holds it (pid and subcommand) and names the pipeline deadlock
+E "$CL/bin/cli" slow & hp=$!; sleep 0.5
+out=$(VAULT_CLI_LOCK_WAIT=1 E "$CL/bin/cli" get item 2>&1); rc=$?; wait $hp
+[ $rc = 75 ] && grep -q "held by pid $hp (slow)" <<<"$out" && grep -q 'pipeline' <<<"$out" \
+  && ok "e57631f: exit 75 names the holder (pid, subcommand) and the pipeline deadlock" || bad "75 message: rc=$rc hp=$hp out=$out"
+cl remove >/dev/null 2>&1; mkentry; cl install >/dev/null
 cl remove >/dev/null && cl check >/dev/null; [ $? = 1 ] && ! grep -q 'cli-lock' "$CL/bin/cli" && ok "remove: the original entry is back" || bad "remove failed"
 # npm's symlink shape; the Oracle's sequence: a SECOND install after the entry became a plain script must never write
 # through the first install's backup symlink into the CLI's own code
