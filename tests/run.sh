@@ -217,14 +217,15 @@ cl remove >/dev/null 2>&1
 mkpipe() { rm -f "$CL/bin/cli" "$CL/bin/cli.pre-cli-lock"; cat > "$CL/bin/cli" <<P
 #!/bin/sh
 # Wrapper: pinned node
-echo "start \$1 \$\$" >> "$CL/order.log"
-case "\$1" in
+v=; for a in "\$@"; do case "\$a" in -*|S1) ;; *) v=\$a; break ;; esac; done
+echo "start \$v \$\$" >> "$CL/order.log"
+case "\$v" in
   get) printf '{"name":"x"}\n' ;;
   encode) base64 -w0 ;;
   create) c=\$(cat); printf 'created:%s\n' "\$c" ;;
   slow) sleep 3 ;;
 esac
-echo "end \$1 \$\$" >> "$CL/order.log"
+echo "end \$v \$\$" >> "$CL/order.log"
 P
 chmod +x "$CL/bin/cli"; }
 mkpipe; rm -f "$CL/data/data.json"; cl install >/dev/null || bad "install on the pipe-shaped entry failed"
@@ -253,10 +254,29 @@ s0=$(date +%s); E "$CL/bin/cli" get item >/dev/null < <(sleep 5); s1=$(date +%s)
 left=$(ls -A "$CL/run" | grep -v -x -e vault-cli.lock -e vault-cli.holder -e vault-cli-stub.told | tr '\n' ' ')
 [ -z "$left" ] && ok "e57631f: no file left behind in the runtime dir by a buffered call" || bad "left in run/: $left"
 # a call that waits out the lock says who holds it (pid and subcommand) and names the pipeline deadlock
-: > "$CL/order.log"; E "$CL/bin/cli" slow & bg=$!; sleep 0.5; hp=$(awk '$1 == "start" && $2 == "slow" {print $3}' "$CL/order.log")
+E "$CL/bin/cli" slow & bg=$!; sleep 0.5
 out=$(VAULT_CLI_LOCK_WAIT=1 E "$CL/bin/cli" get item 2>&1); rc=$?; wait $bg
-[ $rc = 75 ] && [ -n "$hp" ] && grep -q "held by pid $hp (slow)" <<<"$out" && grep -q 'pipeline' <<<"$out" \
-  && ok "e57631f: exit 75 names the holder (pid, subcommand) and the pipeline deadlock" || bad "75 message: rc=$rc hp=$hp out=$out"
+[ $rc = 75 ] && grep -q 'pipeline deadlock (row e57631f)' <<<"$out" && grep -q 'fuser -v' <<<"$out" \
+  && ok "e57631f: exit 75 names the pipeline deadlock and how to find the holder" || bad "75 message: rc=$rc out=$out"
+# xreview r1 item 1: an option before the verb still buffers (the verb is the first non-option; --session takes a value)
+: > "$CL/order.log"
+out=$( { sleep 1; VAULT_CLI_LOCK_WAIT=4 E "$CL/bin/cli" get template item; } | VAULT_CLI_LOCK_WAIT=4 E "$CL/bin/cli" --nointeraction --session S1 encode | VAULT_CLI_LOCK_WAIT=4 E timeout 20 "$CL/bin/cli" --session=S2 create item 2>"$CL/pipe.err"); rc=$?
+[ $rc = 0 ] && [ "$out" = "$want" ] && ! grep -q 'vault CLI busy' "$CL/pipe.err" \
+  && ok "e57631f: options before the verb (--nointeraction, --session X, --session=X) still buffer: no deadlock" || bad "options pipeline: rc=$rc out=$out err=$(tr '\n' ' ' < "$CL/pipe.err" | cut -c1-160)"
+# NUL bytes pass (the copy is a file, not a shell variable); over 16 MiB is refused before the lock, nothing left
+got=$(printf 'a\0b' | E "$CL/bin/cli" encode); [ "$got" = "$(printf 'a\0b' | base64 -w0)" ] && ok "e57631f: a NUL byte in the input reaches the CLI" || bad "NUL: got=$got"
+out=$(head -c 16777217 /dev/zero | E "$CL/bin/cli" encode 2>&1 >/dev/null); rc=$?
+[ $rc = 75 ] && grep -q 'over 16 MiB' <<<"$out" && [ -z "$(ls -A "$CL/run" | grep '^vault-cli-in')" ] && ok "e57631f: a piped input over 16 MiB is refused (75), no copy left" || bad "cap: rc=$rc out=$out"
+# a call killed while it waits for the lock removes its copy (the trap; not on SIGKILL). A shell runs a trap only once its
+# foreground child returns, so the TERM takes effect when flock returns (here: when the 3 s holder ends), as in v2
+E "$CL/bin/cli" slow & bg=$!; sleep 0.3
+( printf secret | VAULT_CLI_LOCK_WAIT=10 E "$CL/bin/cli" encode >/dev/null 2>&1 ) & sleep 0.5
+cp=$(pgrep -f -n "$CL/bin/cli encode"); n1=$(ls -A "$CL/run" | grep -c '^vault-cli-in'); [ -n "$cp" ] && kill -TERM "$cp"; wait $bg; sleep 0.5; n2=$(ls -A "$CL/run" | grep -c '^vault-cli-in')
+[ "$n1" = 1 ] && [ "$n2" = 0 ] && ok "e57631f: a TERM while it waits for the lock removes the copy (1 before, 0 after)" || bad "trap: pid=${cp:-none} before=$n1 after=$n2"
+# a runtime dir that is not this user's own directory is refused for a piped stdin reader
+mkdir -p "$CL/otherrt"; ln -sfn "$CL/run" "$CL/rtlink"
+out=$(printf x | HOME="$CL/home" BITWARDENCLI_APPDATA_DIR="$CL/data" XDG_RUNTIME_DIR="$CL/rtlink" "$CL/bin/cli" encode 2>&1); rc=$?
+[ $rc = 75 ] && grep -q "not a directory this user owns" <<<"$out" && ok "e57631f: a symlinked runtime dir is refused for a buffered call" || bad "rt symlink: rc=$rc out=$out"
 cl remove >/dev/null 2>&1; mkentry; cl install >/dev/null
 cl remove >/dev/null && cl check >/dev/null; [ $? = 1 ] && ! grep -q 'cli-lock' "$CL/bin/cli" && ok "remove: the original entry is back" || bad "remove failed"
 # npm's symlink shape; the Oracle's sequence: a SECOND install after the entry became a plain script must never write
