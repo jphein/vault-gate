@@ -285,8 +285,9 @@ out=$(HOME="$CL/home" BITWARDENCLI_APPDATA_DIR="$CL/data" XDG_RUNTIME_DIR="$CL/r
 # xreview r2: an unlink that fails refuses the call: the CLI never runs with its plaintext copy still named
 mkdir -p "$CL/badrm"; printf '#!/bin/sh\nexit 1\n' > "$CL/badrm/rm"; chmod +x "$CL/badrm/rm"; : > "$CL/order.log"
 out=$(printf secret | PATH="$CL/badrm:$PATH" E "$CL/bin/cli" encode 2>&1); rc=$?
-[ $rc = 75 ] && grep -q "cannot unlink the buffered copy" <<<"$out" && ! grep -q '^start encode' "$CL/order.log" \
-  && ok "e57631f: a failing unlink refuses the call, the CLI never runs" || bad "bad rm: rc=$rc out=$out order=$(tr '\n' ' ' < "$CL/order.log")"
+left=$(ls "$CL/run" | grep '^vault-cli-in' | head -n 1)
+[ $rc = 75 ] && [ -n "$left" ] && grep -q "cannot unlink the buffered copy $CL/run/$left" <<<"$out" && ! grep -q '^start encode' "$CL/order.log" \
+  && ok "e57631f: a failing unlink refuses the call, the CLI never runs, and the refusal names the copy left behind (r3)" || bad "bad rm: rc=$rc left=${left:-none} out=$out order=$(tr '\n' ' ' < "$CL/order.log")"
 rm -f "$CL/run"/vault-cli-in.*
 # xreview r2 item 1: the wrapped entry run explicitly by dash (the entry's /bin/sh on Debian/Ubuntu), a piped encode
 if command -v dash >/dev/null; then got=$(printf x | E dash "$CL/bin/cli" encode 2>&1); [ "$got" = "$(printf x | base64 -w0)" ] && ok "e57631f: a piped encode through the wrapped entry under dash explicitly" || bad "dash: got=$got"; else bad "dash is not installed: the entry's shell is untested"; fi

@@ -14,7 +14,8 @@
 #      stdin and unlinked before the CLI starts (a producer that never closes the pipe keeps that copy waiting, as it
 #      kept the CLI waiting before, but no longer while holding the lock): as a later pipeline stage it would otherwise hold the lock waiting for an
 #      earlier vault CLI stage that cannot run until it gets the lock (row e57631f, squire on katana 12-14). Every
-#      locked call still runs alone.
+#      locked call sharing one runtime dir still runs alone. KNOWN LIMIT (unchanged since v2): the lock lives in
+#      XDG_RUNTIME_DIR, so callers given different values take different locks (xreview r3).
 #      Interactive unlock/login are exempt: a person at a password prompt would stall every caller. KNOWN LIMIT: they
 #      still read data.json when they start and write it when they finish, so a locked call at either moment can race
 #      them; guard 2 makes such a wipe loud at once.
@@ -51,7 +52,8 @@ case "${1:-}" in
        if [ -p /dev/stdin ]; then
          # the copy: a 0600 file in the runtime dir this user owns (tmpfs, where vault-gate keeps its session token), opened
          # as stdin and unlinked before the CLI starts; removed by a trap if this call ends first (a signal during the lock
-         # wait acts when flock returns, as a shell defers traps; not on SIGKILL)
+         # wait acts when flock returns, as a shell defers traps). LEFT BEHIND on SIGKILL, or when it cannot be unlinked
+         # (the refusal names it; xreview r3)
          trap "rm -f \"\$__f\"" EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM
          __f=$(umask 077; mktemp "$__rt/vault-cli-in.XXXXXX") && head -c 16777217 > "$__f" && [ "$(wc -c < "$__f")" -le 16777216 ] \
            || { echo "vault CLI: cannot buffer the piped input, or it is over 16 MiB: refusing" >&2; exit 75; }
@@ -61,7 +63,7 @@ case "${1:-}" in
      flock -w "${VAULT_CLI_LOCK_WAIT:-120}" 9 || { echo "vault CLI busy: another CLI process held $__rt/vault-cli.lock for ${VAULT_CLI_LOCK_WAIT:-120} s (fuser -v names it). If that holder is a later stage of this pipeline waiting for input, this is the pipeline deadlock (row e57631f): the installed cli-lock may predate v3 (cli-lock.sh check)" >&2; exit 75; }
      if [ -n "$__f" ]; then
        exec 0<"$__f"
-       rm -f "$__f" || { echo "vault CLI: cannot unlink the buffered copy before the CLI starts: refusing" >&2; exit 75; }
+       rm -f "$__f" || { echo "vault CLI: cannot unlink the buffered copy $__f before the CLI starts: refusing (remove it by hand)" >&2; exit 75; }
        __f=; trap - EXIT HUP INT TERM
      fi ;;
 esac
