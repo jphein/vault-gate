@@ -276,7 +276,20 @@ cp=$(pgrep -f -n "$CL/bin/cli encode"); n1=$(ls -A "$CL/run" | grep -c '^vault-c
 # a runtime dir that is not this user's own directory is refused for a piped stdin reader
 mkdir -p "$CL/otherrt"; ln -sfn "$CL/run" "$CL/rtlink"
 out=$(printf x | HOME="$CL/home" BITWARDENCLI_APPDATA_DIR="$CL/data" XDG_RUNTIME_DIR="$CL/rtlink" "$CL/bin/cli" encode 2>&1); rc=$?
-[ $rc = 75 ] && grep -q "not a directory this user owns" <<<"$out" && ok "e57631f: a symlinked runtime dir is refused for a buffered call" || bad "rt symlink: rc=$rc out=$out"
+[ $rc = 75 ] && grep -q "not a 0700 directory this user owns" <<<"$out" && ok "e57631f: a symlinked runtime dir is refused" || bad "rt symlink: rc=$rc out=$out"
+# xreview r2: every locked call needs a 0700 runtime dir this user owns (a 0755 one is refused even for a plain get)
+mkdir -p "$CL/rt755"; chmod 755 "$CL/rt755"; : > "$CL/order.log"
+out=$(HOME="$CL/home" BITWARDENCLI_APPDATA_DIR="$CL/data" XDG_RUNTIME_DIR="$CL/rt755" "$CL/bin/cli" get item 2>&1); rc=$?
+[ $rc = 75 ] && grep -q "not a 0700 directory" <<<"$out" && [ ! -s "$CL/order.log" ] && [ ! -e "$CL/rt755/vault-cli.lock" ] \
+  && ok "e57631f: a 0755 runtime dir is refused for any locked call, before the lock file is made" || bad "rt 0755: rc=$rc out=$out"
+# xreview r2: an unlink that fails refuses the call: the CLI never runs with its plaintext copy still named
+mkdir -p "$CL/badrm"; printf '#!/bin/sh\nexit 1\n' > "$CL/badrm/rm"; chmod +x "$CL/badrm/rm"; : > "$CL/order.log"
+out=$(printf secret | PATH="$CL/badrm:$PATH" E "$CL/bin/cli" encode 2>&1); rc=$?
+[ $rc = 75 ] && grep -q "cannot unlink the buffered copy" <<<"$out" && ! grep -q '^start encode' "$CL/order.log" \
+  && ok "e57631f: a failing unlink refuses the call, the CLI never runs" || bad "bad rm: rc=$rc out=$out order=$(tr '\n' ' ' < "$CL/order.log")"
+rm -f "$CL/run"/vault-cli-in.*
+# xreview r2 item 1: the wrapped entry run explicitly by dash (the entry's /bin/sh on Debian/Ubuntu), a piped encode
+if command -v dash >/dev/null; then got=$(printf x | E dash "$CL/bin/cli" encode 2>&1); [ "$got" = "$(printf x | base64 -w0)" ] && ok "e57631f: a piped encode through the wrapped entry under dash explicitly" || bad "dash: got=$got"; else bad "dash is not installed: the entry's shell is untested"; fi
 cl remove >/dev/null 2>&1; mkentry; cl install >/dev/null
 cl remove >/dev/null && cl check >/dev/null; [ $? = 1 ] && ! grep -q 'cli-lock' "$CL/bin/cli" && ok "remove: the original entry is back" || bad "remove failed"
 # npm's symlink shape; the Oracle's sequence: a SECOND install after the entry became a plain script must never write

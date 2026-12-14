@@ -10,8 +10,9 @@
 # The entry every caller runs, ~/.npm-global/bin/<cli> (vault-gate, the wrapper, xreview, the timers), gets:
 #   1. a host-wide flock held for the CLI's whole life (the fd survives exec): wait VAULT_CLI_LOCK_WAIT (120 s), else 75,
 #      naming the pipeline deadlock. A stdin reader (encode, create, edit, found past any options) fed by a pipe copies
-#      its input to EOF BEFORE taking the lock, into a 0600 file in this user's runtime dir that is opened as its stdin
-#      and unlinked before the CLI starts: as a later pipeline stage it would otherwise hold the lock waiting for an
+#      its input to EOF BEFORE taking the lock, into a 0600 file in this user's 0700 runtime dir that is opened as its
+#      stdin and unlinked before the CLI starts (a producer that never closes the pipe keeps that copy waiting, as it
+#      kept the CLI waiting before, but no longer while holding the lock): as a later pipeline stage it would otherwise hold the lock waiting for an
 #      earlier vault CLI stage that cannot run until it gets the lock (row e57631f, squire on katana 12-14). Every
 #      locked call still runs alone.
 #      Interactive unlock/login are exempt: a person at a password prompt would stall every caller. KNOWN LIMIT: they
@@ -38,6 +39,9 @@ case "${1:-}" in
   *) # a stdin reader (encode, create, edit) fed by a pipe copies its input to EOF BEFORE the lock (row e57631f): else,
      # as a later stage of a pipeline, it would hold the lock waiting for input an earlier vault CLI stage cannot produce
      # until it gets the lock. The verb is the first word that is not an option (--session takes a value; xreview r1).
+     # the runtime dir holds the lock and any buffered input: it must be a 0700 directory this user owns, not a symlink,
+     # or another user could swap the lock file or the copy (xreview r2; systemd makes /run/user/<uid> exactly that)
+     { [ ! -L "$__rt" ] && [ "$(stat -c "%u %a" -- "$__rt" 2>/dev/null)" = "$(id -u) 700" ]; } || { echo "vault CLI: $__rt is not a 0700 directory this user owns: refusing (it holds the lock and any buffered input)" >&2; exit 75; }
      __v= __s= __f=
      for __x in "$@"; do
        if [ -n "$__s" ]; then __s=; continue; fi
@@ -48,7 +52,6 @@ case "${1:-}" in
          # the copy: a 0600 file in the runtime dir this user owns (tmpfs, where vault-gate keeps its session token), opened
          # as stdin and unlinked before the CLI starts; removed by a trap if this call ends first (a signal during the lock
          # wait acts when flock returns, as a shell defers traps; not on SIGKILL)
-         { [ -d "$__rt" ] && [ ! -L "$__rt" ] && [ -O "$__rt" ]; } || { echo "vault CLI: $__rt is not a directory this user owns: refusing to buffer the piped input" >&2; exit 75; }
          trap "rm -f \"\$__f\"" EXIT; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM
          __f=$(umask 077; mktemp "$__rt/vault-cli-in.XXXXXX") && head -c 16777217 > "$__f" && [ "$(wc -c < "$__f")" -le 16777216 ] \
            || { echo "vault CLI: cannot buffer the piped input, or it is over 16 MiB: refusing" >&2; exit 75; }
@@ -56,7 +59,11 @@ case "${1:-}" in
      esac
      exec 9>>"$__rt/vault-cli.lock"
      flock -w "${VAULT_CLI_LOCK_WAIT:-120}" 9 || { echo "vault CLI busy: another CLI process held $__rt/vault-cli.lock for ${VAULT_CLI_LOCK_WAIT:-120} s (fuser -v names it). If that holder is a later stage of this pipeline waiting for input, this is the pipeline deadlock (row e57631f): the installed cli-lock may predate v3 (cli-lock.sh check)" >&2; exit 75; }
-     if [ -n "$__f" ]; then exec 0<"$__f"; rm -f "$__f"; __f=; trap - EXIT HUP INT TERM; fi ;;
+     if [ -n "$__f" ]; then
+       exec 0<"$__f"
+       rm -f "$__f" || { echo "vault CLI: cannot unlink the buffered copy before the CLI starts: refusing" >&2; exit 75; }
+       __f=; trap - EXIT HUP INT TERM
+     fi ;;
 esac
 if [ -f "$__vd/data.json" ] && python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if list(d)==[\"stateVersion\"] else 1)" "$__vd/data.json" 2>/dev/null; then
   case "${1:-}" in
