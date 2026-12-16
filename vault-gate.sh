@@ -109,6 +109,15 @@ token_read() {   # token_read [secs]: with secs, the keyring lookup is bounded t
     fi
 }
 
+cli_status() {   # cli_status <secs> [token]: the status word from the CLI, or "unknown"
+    # A word counts only when the CLI itself exited 0 within <secs> and printed JSON with a status: output followed by
+    # a timeout or a failing exit is not an answer (a pipe into the parser would report the parser's success instead).
+    local out
+    if [ -n "${2:-}" ]; then out=$(BW_SESSION="$2" timeout -k 1 "$1" "$BW" status 2>/dev/null) || { echo unknown; return; }
+    else out=$(timeout -k 1 "$1" "$BW" status 2>/dev/null) || { echo unknown; return; }; fi
+    printf '%s' "$out" | python3 -I -c "import json,sys; d=json.load(sys.stdin); s=d.get('status') if isinstance(d, dict) else None; print(s if isinstance(s, str) and s else 'unknown')" 2>/dev/null || echo unknown
+}
+
 token_clear() {   # clear ONLY the value we found stale, under the lock the publisher (vault-unlock.sh) also takes
     local stale="$1"   # token_clear <token> [secs]: with secs, each keyring call is bounded to that many seconds
     local bound=()
@@ -129,9 +138,7 @@ token_clear() {   # clear ONLY the value we found stale, under the lock the publ
 
 TOKEN=$(token_read)
 if [ -n "$TOKEN" ]; then
-    STATUS=$(BW_SESSION="$TOKEN" timeout -k 1 "$STATUS_TIMEOUT" "$BW" status 2>/dev/null \
-        | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
-        || echo "unknown")
+    STATUS=$(cli_status "$STATUS_TIMEOUT" "$TOKEN")
     [ -n "$STATUS" ] || STATUS=unknown
     case "$STATUS" in
         unlocked)
@@ -155,9 +162,7 @@ if [ -n "$TOKEN" ]; then
 fi
 
 # Check vault status without a session
-STATUS=$(timeout -k 1 "$STATUS_TIMEOUT" "$BW" status 2>/dev/null \
-    | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
-    || echo "unknown")
+STATUS=$(cli_status "$STATUS_TIMEOUT")
 
 if [ "$STATUS" = "unauthenticated" ]; then
     # Logged out (a server-side logout, a changed master password, a revoked session): the same window as an unlock,
@@ -339,9 +344,7 @@ while now_left; [ "$NOW" -lt "$DEADLINE" ]; do
     TOKEN=$(token_read "$LEFT")
     if [ -n "$TOKEN" ]; then
         now_left
-        VERIFY=$(BW_SESSION="$TOKEN" timeout -k 1 "$LEFT" "$BW" status 2>/dev/null \
-            | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
-            || echo "unknown")
+        VERIFY=$(cli_status "$LEFT" "$TOKEN")
         if [ "$VERIFY" = "unlocked" ]; then
             echo "VAULT: Unlocked successfully. Proceeding." >&2
             exit 0
