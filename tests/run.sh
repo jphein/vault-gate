@@ -166,14 +166,33 @@ printf '#!/bin/sh\necho %s\nsleep 8\n' "'{\"status\":\"unlocked\"}'" > "$T/bin/b
 unverified "the CLI says unlocked, then times out" VAULT_GATE_STATUS_TIMEOUT=1
 printf '#!/bin/sh\necho %s\nexit 127\n' "'{\"status\":\"unlocked\"}'" > "$T/bin/bw"; chmod +x "$T/bin/bw"
 unverified "the CLI says unlocked, then exits 127"
-# The same rule in the wait: a keyring that keeps returning the token, a CLI that says unlocked and exits 127. The
-# first check clears and opens the window; the wait must not read the failing CLI's "unlocked" as a verified unlock.
+# The same rule in the wait: a keyring that keeps returning the token, and a CLI whose "unlocked" is no answer. The
+# first check clears and opens the window; the wait must not read that "unlocked" as a verified unlock.
 mkdir -p "$T/krtok"; printf '#!/bin/sh\ncase "$1" in lookup) echo tok-kr; exit 0 ;; clear) exit 0 ;; store) cat >/dev/null; exit 1 ;; esac\nexit 1\n' > "$T/krtok/secret-tool"; chmod +x "$T/krtok/secret-tool"
-rm -rf "$T/run/vault-gate.remote-open"; rm -f "$T/run/bw-session-token"
-out=$(run env PATH="$T/krtok:$T/bin:$PATH" VAULT_GATE_MAX_WAIT=2); rc=$?
-[ $rc -eq 2 ] && ! grep -q "Unlocked successfully" <<<"$out" && grep -q "timed out after 2s" <<<"$out" \
-  && ok "the wait reads a failing CLI's 'unlocked' as no answer: blocked on the timeout" || bad "wait accepted a failing CLI: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-250)"
-rm -rf "$T/run/vault-gate.remote-open"
+waitcase() {  # label
+  rm -rf "$T/run/vault-gate.remote-open"; rm -f "$T/run/bw-session-token"
+  local out rc; out=$(run env PATH="$T/krtok:$T/bin:$PATH" VAULT_GATE_MAX_WAIT=2); rc=$?
+  [ $rc -eq 2 ] && ! grep -q "Unlocked successfully" <<<"$out" && grep -q "timed out after 2s" <<<"$out" \
+    && ok "the wait reads $1 as no answer: blocked on the timeout" || bad "wait accepted $1: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-250)"
+  rm -rf "$T/run/vault-gate.remote-open"
+}
+waitcase "a CLI that says unlocked and exits 127"
+# Only the exact word counts, read from the raw output: a status of "unlocked" plus a newline (which a shell would
+# strip), or with a NUL inside (which a shell would drop), is not "unlocked". Both branches: the first check, the wait.
+cat > "$T/bin/bw" <<'S'
+#!/bin/sh
+printf '{"status":"unlocked\\n"}\n'
+S
+chmod +x "$T/bin/bw"
+unverified "the status is unlocked plus a newline"
+waitcase "a status of unlocked plus a newline"
+cat > "$T/bin/bw" <<'S'
+#!/bin/sh
+printf '{"status":"un\000locked"}\n'
+S
+chmod +x "$T/bin/bw"
+unverified "the status has a NUL inside"
+waitcase "a status with a NUL inside"
 printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"
 out=$(run env VAULT_GATE_BW="$T/bin/no-such-cli"); rc=$?
 [ $rc -eq 2 ] && [ -f "$T/run/bw-session-token" ] && ! grep -q "Proceeding" <<<"$out" \

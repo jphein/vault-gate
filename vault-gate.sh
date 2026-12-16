@@ -109,13 +109,26 @@ token_read() {   # token_read [secs]: with secs, the keyring lookup is bounded t
     fi
 }
 
-cli_status() {   # cli_status <secs> [token]: the status word from the CLI, or "unknown"
-    # A word counts only when the CLI itself exited 0 within <secs> and printed JSON with a status: output followed by
-    # a timeout or a failing exit is not an answer (a pipe into the parser would report the parser's success instead).
-    local out
-    if [ -n "${2:-}" ]; then out=$(BW_SESSION="$2" timeout -k 1 "$1" "$BW" status 2>/dev/null) || { echo unknown; return; }
-    else out=$(timeout -k 1 "$1" "$BW" status 2>/dev/null) || { echo unknown; return; }; fi
-    printf '%s' "$out" | python3 -I -c "import json,sys; d=json.load(sys.stdin); s=d.get('status') if isinstance(d, dict) else None; print(s if isinstance(s, str) and s else 'unknown')" 2>/dev/null || echo unknown
+# The parser of the CLI's status output: it reads the raw bytes (a NUL makes the JSON invalid) and prints only an exact
+# known word, so nothing a shell strips afterwards (a trailing newline) can turn another value into one.
+readonly VG_STATUS_PARSE='import json, sys
+try:
+    d = json.loads(sys.stdin.buffer.read())
+except Exception:
+    sys.exit(1)
+s = d.get("status") if isinstance(d, dict) else None
+print(s if s in ("unlocked", "locked", "unauthenticated") else "unknown")'
+
+cli_status() {   # cli_status <secs> [token]: "unlocked", "locked", "unauthenticated" or "unknown"
+    # A word counts only when the CLI itself exited 0 within <secs> AND the parser accepted its output: output followed
+    # by a timeout or a failing exit is not an answer. The CLI's output goes straight into the parser (never through a
+    # shell variable), and the exit status of each side is read from PIPESTATUS.
+    local w
+    w=$( { if [ -n "${2:-}" ]; then BW_SESSION="$2" timeout -k 1 "$1" "$BW" status
+           else timeout -k 1 "$1" "$BW" status; fi; } 2>/dev/null \
+         | python3 -I -c "$VG_STATUS_PARSE" 2>/dev/null
+         s=("${PIPESTATUS[@]}"); [ "${s[0]}" = 0 ] && [ "${s[1]}" = 0 ] ) || w=""
+    case "$w" in unlocked|locked|unauthenticated) echo "$w" ;; *) echo unknown ;; esac
 }
 
 token_clear() {   # clear ONLY the value we found stale, under the lock the publisher (vault-unlock.sh) also takes
