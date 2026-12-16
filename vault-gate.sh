@@ -25,6 +25,8 @@ else clock_s() { date +%s 2>/dev/null; }; fi
 now_left() {
     NOW=$(clock_s)
     case "$NOW" in ''|*[!0-9]*) echo "BLOCKED: vault-gate could not read the clock; try the bw command again." >&2; exit 2 ;; esac
+    [ "${#NOW}" -le 12 ] || { echo "BLOCKED: vault-gate could not read the clock; try the bw command again." >&2; exit 2; }
+    NOW=$((10#$NOW))   # decimal: a leading zero (08) is not octal
     LEFT=$(( ${DEADLINE:-NOW} - NOW )); [ "$LEFT" -ge 1 ] || LEFT=1
 }
 

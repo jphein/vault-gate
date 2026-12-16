@@ -205,6 +205,20 @@ for c in garbage nodate; do
   [ $rc -eq 2 ] && grep -q "could not read the clock" <<<"$out" \
     && ok "clock $c: blocked (exit 2), said so" || bad "clock $c: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 done
+# A reading with a leading zero is decimal, never octal (08 in shell arithmetic is an error that exits 1), and an
+# overlong one blocks. MAX_WAIT=0, so a fixed test clock cannot hold the loop open.
+printf '08.00 1.00\n' > "$T/uptime-08"; printf '1234567890123 1\n' > "$T/uptime-long"
+rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
+out=$(run env VAULT_GATE_UPTIME="$T/uptime-08" VAULT_GATE_MAX_WAIT=0 timeout -k 2 30); rc=$?
+# (bash aborts the command on such an error rather than the script, so the exit code alone cannot tell: no shell
+# error may appear at all)
+[ $rc -eq 2 ] && grep -q "timed out after 0s" <<<"$out" && ! grep -q "could not read the clock" <<<"$out" \
+  && ! grep -q -E "value too great|syntax error|integer expected|expression expected" <<<"$out" \
+  && ok "clock reading 08 is decimal: exit 2 on the timeout, no arithmetic error" || bad "clock 08: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
+out=$(run env VAULT_GATE_UPTIME="$T/uptime-long" VAULT_GATE_MAX_WAIT=0 timeout -k 2 30); rc=$?
+[ $rc -eq 2 ] && grep -q "could not read the clock" <<<"$out" \
+  && ok "an overlong clock reading blocks (exit 2), said so" || bad "clock long: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
 chmod 755 "$T/run"; out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
 grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && ok "a runtime dir that is not 0700 is refused" || bad "runtime dir check: rc=$rc out=$out"
