@@ -245,9 +245,28 @@ sum1=$(sha256sum < "$CL/bin/cli"); cl install >/dev/null; [ "$(sha256sum < "$CL/
 ( exec 9>>"$CL/run/vault-cli.lock"; flock 9; sleep 3 ) & hp=$!; sleep 0.3
 out=$(VAULT_CLI_LOCK_WAIT=1 E "$CL/bin/cli" x 2>&1); rc=$?; wait $hp
 [ $rc = 75 ] && grep -q "vault CLI busy" <<<"$out" && ok "a lock held past VAULT_CLI_LOCK_WAIT: exit 75, says why" || bad "lock wait: rc=$rc out=$out"
-( exec 9>>"$CL/run/vault-cli.lock"; flock 9; sleep 3 ) & hp=$!; sleep 0.3
-s0=$(date +%s); VAULT_CLI_LOCK_WAIT=2 E "$CL/bin/cli" unlock >/dev/null 2>&1; rcu=$?; s1=$(date +%s); wait $hp
-[ $rcu = 0 ] && [ $((s1 - s0)) -le 1 ] && ok "unlock runs at once while another CLI holds the lock (no wait)" || bad "unlock waited: rc=$rcu took $((s1 - s0)) s"
+# "Ran at once" is timed in milliseconds: whole seconds read 2 for a 1.1 s run that crosses two boundaries. Each
+# holder below waits 2.5 s or more, so a run that waited on one lands far above the limit.
+# Monotonic (/proc/uptime, 10 ms steps; a clock change cannot move it) and fail-closed: a timer that gives no number,
+# or an interval that is negative, is a failure, never 0 ms.
+ms() { local u _r; read -r u _r < /proc/uptime || return 1; [[ $u =~ ^([0-9]+)\.([0-9]{2})$ ]] || return 1
+       echo $(( BASH_REMATCH[1] * 1000 + 10#${BASH_REMATCH[2]} * 10 )); }
+# Each holder below holds for HOLD_S; a call that waited on it takes about that long. "At once" is half the hold:
+# about 3x a call's measured ~1 s, and well under a wait.
+# ready FILE: wait (at most 5 s) until a holder has signalled that it holds; a holder that never does fails the run
+ready() { local n=0; until [ -e "$1" ]; do n=$((n + 1)); [ $n -gt 100 ] && { bad "holder never signalled: $1"; return 1; }; sleep 0.05; done; }
+HOLD_S=${HOLD_S:-6}; AT_ONCE_MS=${AT_ONCE_MS:-$(( HOLD_S * 1000 / 2 ))}
+at_once() { [[ $1 =~ ^[0-9]+$ && $2 =~ ^[0-9]+$ && $AT_ONCE_MS =~ ^[0-9]+$ ]] && [ $(( $2 - $1 )) -ge 0 ] && [ $(( $2 - $1 )) -le "$AT_ONCE_MS" ]; }
+t0=$(ms); t1=$(ms)
+at_once "$t0" "$t1" && ! at_once "" "" && ! at_once "$t0" "" && ! at_once 2000 1000 && ! at_once 0 $((AT_ONCE_MS + 1)) && at_once 0 "$AT_ONCE_MS" \
+  && ok "timer: monotonic ms read; empty, negative and over-limit intervals fail ($t0 -> $t1)" || bad "timer controls: t0=$t0 t1=$t1"
+rm -f "$CL/held"; ( exec 9>>"$CL/run/vault-cli.lock"; flock 9; : > "$CL/held"; sleep "$HOLD_S" ) & hp=$!; ready "$CL/held"
+s0=$(ms); VAULT_CLI_LOCK_WAIT=2 E "$CL/bin/cli" unlock >/dev/null 2>&1; rcu=$?; s1=$(ms); wait $hp
+[ $rcu = 0 ] && at_once "$s0" "$s1" && ok "unlock runs at once while another CLI holds the lock (no wait; $((s1 - s0)) ms)" || bad "unlock waited: rc=$rcu took ${s0:-?}->${s1:-?} ms"
+# control: a call that DOES wait on the same hold is caught by the same limit (the timing can see a wait)
+rm -f "$CL/held"; ( exec 9>>"$CL/run/vault-cli.lock"; flock 9; : > "$CL/held"; sleep "$HOLD_S" ) & hp=$!; ready "$CL/held"
+s0=$(ms); VAULT_CLI_LOCK_WAIT=$(( HOLD_S + 4 )) E "$CL/bin/cli" status >/dev/null 2>&1; rcw=$?; s1=$(ms); wait $hp
+[ $rcw = 0 ] && ! at_once "$s0" "$s1" && ok "control: a status that waits on the hold is not 'at once' ($((s1 - s0)) ms)" || bad "control: a waiting status read as at once: rc=$rcw ${s0:-?}->${s1:-?} ms"
 # the stub guard (Sen 21:35): a wiped data.json refuses everything but the recovery set, and mails the lead ONCE
 printf '{"stateVersion":67}' > "$CL/data/data.json"; : > "$CL/raven.log"; : > "$CL/order.log"
 out=$(E "$CL/bin/cli" get item 2>&1); rc=$?; out2=$(E "$CL/bin/cli" list items 2>&1); rc2=$?
@@ -260,10 +279,10 @@ rm -f "$CL/run/vault-cli-stub.told"; : > "$CL/raven.log"
 out=$(E "$CL/bin/cli" --session=FAKE-TOKEN-123 list items 2>&1)
 ! grep -q 'FAKE-TOKEN' <<<"$out" && ! grep -q 'FAKE-TOKEN' "$CL/raven.log" && grep -q 'refusing "--session"' <<<"$out" \
   && ok "stub guard: an argument's value (--session=…) never reaches stderr or the lead's mail" || bad "arg leak: out=$out mail=$(cat "$CL/raven.log")"
-printf '#!/bin/sh\nsleep 3\necho "$*" >> "%s/raven.log"\n' "$CL" > "$CL/home/.local/bin/raven"; rm -f "$CL/run/vault-cli-stub.told"
-E "$CL/bin/cli" get item >/dev/null 2>&1 & gp=$!; sleep 0.5
-s0=$(date +%s); E "$CL/bin/cli" status >/dev/null 2>&1; s1=$(date +%s); wait $gp
-[ $((s1 - s0)) -le 1 ] && ok "stub guard: the lead's mail runs without the host lock (a concurrent status did not wait on it)" || bad "mail held the lock: status waited $((s1 - s0)) s"
+printf '#!/bin/sh\n: > "%s/mailing"\nsleep %s\necho "$*" >> "%s/raven.log"\n' "$CL" "$HOLD_S" "$CL" > "$CL/home/.local/bin/raven"; rm -f "$CL/run/vault-cli-stub.told"
+rm -f "$CL/mailing"; E "$CL/bin/cli" get item >/dev/null 2>&1 & gp=$!; ready "$CL/mailing"
+s0=$(ms); E "$CL/bin/cli" status >/dev/null 2>&1; rcs=$?; s1=$(ms); wait $gp
+[ $rcs = 0 ] && at_once "$s0" "$s1" && ok "stub guard: the lead's mail runs without the host lock (a concurrent status did not wait on it; $((s1 - s0)) ms)" || bad "mail held the lock: rc=$rcs status waited ${s0:-?}->${s1:-?} ms"
 printf '#!/bin/sh\necho "$*" >> "%s/raven.log"\n' "$CL" > "$CL/home/.local/bin/raven"
 printf '{"stateVersion":67,"global_account_activeAccountId":"x"}' > "$CL/data/data.json"; E "$CL/bin/cli" get item >/dev/null 2>&1
 [ ! -e "$CL/run/vault-cli-stub.told" ] && ok "stub guard: a healthy state clears the told-stamp (the next wipe mails again)" || bad "stub stamp not cleared"
@@ -307,8 +326,8 @@ o=$(cut -d' ' -f1 "$CL/order.log" | tr '\n' ' ')
 [ "$o" = "start end start end " ] && ok "e57631f: two concurrent piped encodes still run one at a time" || bad "concurrent encodes: $(tr '\n' ' ' < "$CL/order.log")"
 # a command that does not read stdin never waits for a pipe's EOF (a caller holding stdin open is not stalled)
 # (timed alone: a shell waits for every member of a pipeline, so the stdin comes from a process substitution)
-s0=$(date +%s); E "$CL/bin/cli" get item >/dev/null < <(sleep 5); s1=$(date +%s)
-[ $((s1 - s0)) -le 1 ] && ok "e57631f: get with a piped stdin that stays open runs at once (only stdin readers buffer)" || bad "get waited on stdin: $((s1 - s0)) s"
+s0=$(ms); E "$CL/bin/cli" get item >/dev/null < <(sleep "$HOLD_S"); rcg=$?; s1=$(ms)
+[ $rcg = 0 ] && at_once "$s0" "$s1" && ok "e57631f: get with a piped stdin that stays open runs at once (only stdin readers buffer; $((s1 - s0)) ms)" || bad "get waited on stdin: rc=$rcg ${s0:-?}->${s1:-?} ms"
 # the buffered input never touches a file: nothing is left in the runtime dir but the lock and the holder note
 left=$(ls -A "$CL/run" | grep -v -x -e vault-cli.lock -e vault-cli.holder -e vault-cli-stub.told | tr '\n' ' ')
 [ -z "$left" ] && ok "e57631f: no file left behind in the runtime dir by a buffered call" || bad "left in run/: $left"
