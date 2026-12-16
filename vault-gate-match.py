@@ -324,13 +324,10 @@ if __name__ == "__main__":
     hit = trips(cmd)
     # The verdict word is the LAST thing printed, after the decision, so a caller can require it with the exit code.
     # If stdout cannot take it (full, closed, or absent), the word is dropped and the exit code alone answers, as
-    # before; stdout is pointed at /dev/null so the interpreter's exit flush adds no stderr and no other exit code.
+    # before. One unbuffered write straight to fd 1: nothing is left in a buffer for the interpreter's exit flush, and
+    # no descriptor is opened, so even a process with none to spare adds no stderr and no other exit code.
     try:
-        sys.stdout.write("TRIP\n" if hit else "PASS\n")
-        sys.stdout.flush()
-    except Exception:
-        try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
-        except OSError:
-            pass
+        os.write(1, b"TRIP\n" if hit else b"PASS\n")
+    except OSError:
+        pass
     sys.exit(0 if hit else 1)

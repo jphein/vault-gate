@@ -31,6 +31,21 @@ nostdout "stdout full, runs the CLI: exit 0, no stderr" 0 full "$R/vault-gate-ma
 nostdout "stdout full, does not: exit 1, no stderr" 1 full "$R/vault-gate-match.py" 'ls -la'
 nostdout "stdout closed, runs the CLI: exit 0, no stderr" 0 closed "$R/vault-gate-match.py" 'bw status'
 nostdout "stdout closed, does not: exit 1, no stderr" 1 closed "$R/vault-gate-match.py" 'ls -la'
+# stdout full AND no descriptor to spare (imports done, then RLIMIT_NOFILE lowered to what is open): the drop path
+# must not need a new descriptor. The source is compiled before the limit, then run as __main__.
+for c in 'bw status:0' 'ls -la:1'; do
+  python3 -I -c '
+import os, re, shlex, sys, resource
+p, cmd = sys.argv[1], sys.argv[2]
+code = compile(open(p).read(), p, "exec")
+sys.argv = [p, cmd]
+n = len(os.listdir("/proc/self/fd")) - 1
+resource.setrlimit(resource.RLIMIT_NOFILE, (n, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+exec(code, {"__name__": "__main__", "__file__": p})
+' "$R/vault-gate-match.py" "${c%:*}" >/dev/full 2>"$T/v.err"; rc=$?
+  [ "$rc" -eq "${c##*:}" ] && [ ! -s "$T/v.err" ] && ok "verdict: stdout full, no descriptor to spare, '${c%:*}': exit ${c##*:}, no stderr" \
+    || bad "verdict: no descriptor to spare, '${c%:*}' (rc=$rc want ${c##*:}; stderr $(wc -c < "$T/v.err") bytes)"
+done
 # Control: a matcher that exits 1 before deciding prints no verdict, so the word is what tells the two apart.
 sed 's/^def trips(text: str) -> bool:$/def trips(text: str) -> bool:\n    sys.exit(1)/' "$R/vault-gate-match.py" > "$T/early-exit-match.py"
 grep -q '^    sys.exit(1)$' "$T/early-exit-match.py" && python3 -I -m py_compile "$T/early-exit-match.py" 2>/dev/null \
