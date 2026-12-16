@@ -9,6 +9,15 @@ BW="${VAULT_GATE_BW:-$HOME/.npm-global/bin/bw}"   # VAULT_GATE_BW: a stub for te
 UNLOCK_SCRIPT="$HOME/.claude/scripts/vault-unlock.sh"
 POLL_INTERVAL=1
 MAX_WAIT="${VAULT_GATE_MAX_WAIT:-120}"  # seconds (tests shorten it)
+# Decimal seconds only, read as base 10 (08 is 8). Anything else (1x, an expression) would be evaluated by shell
+# arithmetic; it means no wait at all, which is what the old loop's numeric test did with it: the command is blocked.
+case "$MAX_WAIT" in
+    [0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]) MAX_WAIT=$((10#$MAX_WAIT)) ;;
+    *) echo "VAULT: VAULT_GATE_MAX_WAIT is not a whole number of seconds (0-9999); not waiting." >&2; MAX_WAIT=0 ;;
+esac
+# Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait.
+if [ -r /proc/uptime ]; then clock_s() { local u _r; read -r u _r < /proc/uptime; echo "${u%%.*}"; }
+else clock_s() { date +%s; }; fi
 
 # D-Bus address needed for secret-tool in shells spawned outside GNOME session
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
@@ -58,10 +67,11 @@ TOKENLOCK="$RUNTIME_DIR/vault-gate.tokenlock"   # flock: token clear (here) vs t
 
 # --- Storage helpers ---
 
-token_read() {
+token_read() {   # token_read [secs]: with secs, the keyring lookup is bounded to that many seconds (the wait loop)
     if [ "$STORAGE" = "keyring" ]; then
         local val
-        val=$(secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)
+        if [ -n "${1:-}" ]; then val=$(timeout -k 1 "$1" secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)
+        else val=$(secret-tool lookup service vault-gate account bw-session 2>/dev/null || true); fi
         if [ -n "$val" ]; then echo "$val"; return; fi
         # vault-unlock.sh may have fallen back to file if keyring write failed
         [ -f "$SESSION_FILE" ] && cat "$SESSION_FILE" || true
@@ -270,17 +280,20 @@ flock -u 9 2>/dev/null || true   # launch done; other callers may now inspect th
 # --- Wait for unlock to complete ---
 
 # MAX_WAIT is seconds by the clock, not a count of polls: a slow poll (a keyring lookup, the CLI's status) used to
-# stretch the wait well past MAX_WAIT and past the hook's own timeout. The wait now ends at the first check after the
-# deadline, so it overruns by at most one poll.
-WAIT_START=$(date +%s)
+# stretch the wait well past MAX_WAIT. The wait now ends at the first check after the deadline, and the poll's keyring
+# lookup and status call are each bounded by the time left (at least 1 s), so the overrun is a few seconds at most.
+# The steps before the wait (the first token check, the desktop probe, opening the window) are outside MAX_WAIT.
+WAIT_START=$(clock_s)
 DEADLINE=$((WAIT_START + MAX_WAIT))
 WAITED=0
 NEXT_NOTE=10
 LAST_STATUS=""
-while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-    TOKEN=$(token_read)
+while [ "$(clock_s)" -lt "$DEADLINE" ]; do
+    LEFT=$(( DEADLINE - $(clock_s) )); [ "$LEFT" -ge 1 ] || LEFT=1
+    TOKEN=$(token_read "$LEFT")
     if [ -n "$TOKEN" ]; then
-        VERIFY=$(BW_SESSION="$TOKEN" "$BW" status 2>/dev/null \
+        LEFT=$(( DEADLINE - $(clock_s) )); [ "$LEFT" -ge 1 ] || LEFT=1
+        VERIFY=$(BW_SESSION="$TOKEN" timeout -k 1 "$LEFT" "$BW" status 2>/dev/null \
             | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
             || echo "unknown")
         if [ "$VERIFY" = "unlocked" ]; then
@@ -307,7 +320,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     fi
 
     sleep $POLL_INTERVAL
-    WAITED=$(( $(date +%s) - WAIT_START ))
+    WAITED=$(( $(clock_s) - WAIT_START ))
 
     if [ "$WAITED" -ge "$NEXT_NOTE" ]; then
         echo "VAULT: Still waiting for unlock... (${WAITED}s/${MAX_WAIT}s)" >&2

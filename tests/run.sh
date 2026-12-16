@@ -152,13 +152,33 @@ out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?; [ $rc -eq 0 ] && [ -f "$T/run/bw-ses
 rm -rf "$T/run/vault-gate.remote-open"; out=$(run env VAULT_GATE_MAX_WAIT=1); rc=$?; [ ! -f "$T/run/bw-session-token" ] && grep -q "Cached token is locked" <<<"$out" && ok "a real run with bw saying locked clears the stale token and opens one window" || bad "real stale: rc=$rc files=$(ls "$T/run" | tr '\n' ' ') out=$out"
 # MAX_WAIT is seconds by the clock: a slow keyring lookup on every poll (3 s here) must not stretch the wait. Counting
 # polls, MAX_WAIT=3 took about 3 x (3 + 1) s plus the lookup before the wait; by the clock the wait ends after the
-# first poll that passes the deadline, so it stays inside the hook's own timeout.
+# first poll that passes the deadline.
 mkdir -p "$T/slow"; printf '#!/bin/sh\ncase "$1" in lookup) sleep 3; exit 1 ;; store) cat >/dev/null; exit 1 ;; clear) exit 0 ;; esac\nexit 1\n' > "$T/slow/secret-tool"; chmod +x "$T/slow/secret-tool"
 rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"; rm -f "$T/run/bw-session-token"
 s0=$(date +%s); out=$(run env PATH="$T/slow:$T/bin:$PATH" VAULT_GATE_MAX_WAIT=3); rc=$?; el=$(( $(date +%s) - s0 ))
 [ $rc -eq 2 ] && grep -q "timed out after 3s" <<<"$out" && [ "$el" -le 10 ] \
   && ok "MAX_WAIT is seconds by the clock: a 3 s keyring lookup per poll, MAX_WAIT=3, ended in ${el}s" \
   || bad "slow polls stretched the wait: MAX_WAIT=3 took ${el}s (limit 10) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+# One poll is bounded by the time left: a 10 s lookup (unbounded before the wait, as before) is cut to MAX_WAIT=3 in
+# the loop: about 10 + 3 + 1 s. An unbounded poll would take 10 + 10 + 1.
+mkdir -p "$T/slow10"; printf '#!/bin/sh\ncase "$1" in lookup) sleep 10; exit 1 ;; store) cat >/dev/null; exit 1 ;; clear) exit 0 ;; esac\nexit 1\n' > "$T/slow10/secret-tool"; chmod +x "$T/slow10/secret-tool"
+rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"; rm -f "$T/run/bw-session-token"
+s0=$(date +%s); out=$(run env PATH="$T/slow10:$T/bin:$PATH" VAULT_GATE_MAX_WAIT=3); rc=$?; el=$(( $(date +%s) - s0 ))
+[ $rc -eq 2 ] && grep -q "timed out after 3s" <<<"$out" && [ "$el" -le 17 ] \
+  && ok "a poll's keyring lookup is bounded by the time left: 10 s lookup, MAX_WAIT=3, ended in ${el}s" \
+  || bad "a slow poll ran past the deadline: took ${el}s (limit 17) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+# MAX_WAIT that is not decimal seconds: never shell arithmetic (an error there exits 1, which does not block); no
+# wait, exit 2, one line saying why. A leading zero is decimal.
+for mw in 1x '1/0' 99999 -1; do
+  rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
+  out=$(run env VAULT_GATE_MAX_WAIT="$mw"); rc=$?
+  [ $rc -eq 2 ] && grep -q "not a whole number" <<<"$out" && grep -q "timed out after 0s" <<<"$out" \
+    && ok "MAX_WAIT '$mw': no wait, blocked (exit 2), said so" || bad "MAX_WAIT '$mw': rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+done
+rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
+out=$(run env VAULT_GATE_MAX_WAIT=01); rc=$?
+[ $rc -eq 2 ] && grep -q "timed out after 1s" <<<"$out" && ! grep -q "not a whole number" <<<"$out" \
+  && ok "MAX_WAIT '01' is 1 s (base 10)" || bad "MAX_WAIT 01: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
 chmod 755 "$T/run"; out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
 grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && ok "a runtime dir that is not 0700 is refused" || bad "runtime dir check: rc=$rc out=$out"
