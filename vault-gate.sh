@@ -4,6 +4,11 @@
 # If locked, opens Ghostty for interactive unlock, waits for token.
 # Exit 0 = allow command, Exit 2 = block command.
 # Status messages go to stderr so Claude Code sees them.
+# vault-gate.sh --dry-run: say what would be done, touch nothing. Only an explicit argument turns it on (the hook
+# runs this script with none); the environment never does.
+
+DRY_RUN=""
+[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
 
 BW="${VAULT_GATE_BW:-$HOME/.npm-global/bin/bw}"   # VAULT_GATE_BW: a stub for tests
 UNLOCK_SCRIPT="$HOME/.claude/scripts/vault-unlock.sh"
@@ -120,7 +125,7 @@ if [ -n "$TOKEN" ]; then
         locked|unauthenticated)
             # A DEFINITE answer from bw with this token: it is stale. Never in a dry run (2026-11-06 13:06: a dry run
             # with a stub bw that said "locked" deleted JP's valid 12:42 token; the window and card that followed were real).
-            if [ -n "${VAULT_GATE_DRY_RUN:-}" ]; then
+            if [ -n "$DRY_RUN" ]; then
                 echo "DRY-RUN: bw says $STATUS for the cached token; a real run would clear it. Nothing touched." >&2
                 exit 0
             fi
@@ -225,7 +230,7 @@ else
             remote_cmd="ssh -t $(printf %q "$(hostname)") bash $(printf %q "$HOME/.claude/scripts/vault-unlock-inline.sh")"
         fi
         open_cmd="systemd-run --user --collect --quiet /usr/bin/ghostty --title='Vault Unlock ($(hostname))' -e $remote_cmd"
-        if [ -n "${VAULT_GATE_DRY_RUN:-}" ]; then
+        if [ -n "$DRY_RUN" ]; then
             echo "DRY-RUN: would open on $desk: $open_cmd" >&2
             rmdir "$LOCK" 2>/dev/null
             exit 0
