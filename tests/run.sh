@@ -159,6 +159,35 @@ out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_
 [ $rc -eq 2 ] && [ ! -f "$T/run/bw-session-token" ] && grep -q "Cached token is locked" <<<"$out" && grep -q "VAULT: Unlock window opened on" <<<"$out" && ! grep -q "DRY-RUN" <<<"$out" \
   && ok "VAULT_GATE_DRY_RUN in a hook-shaped call changes nothing: token cleared, window opened, blocked" || bad "env dry run honoured: rc=$rc token=$([ -f "$T/run/bw-session-token" ] && echo kept || echo cleared) out=$(tr '\n' ' ' <<<"$out" | cut -c1-300)"
 rm -rf "$T/run/vault-gate.remote-open"
+# Nor can the config file: it is sourced after the flag is set, and the flag is readonly.
+mkdir -p "$T/.config/vault-gate"; printf 'VG_DRY_RUN=1\nDRY_RUN=1\n' > "$T/.config/vault-gate/config"
+printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"
+out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_MAX_WAIT=1); rc=$?
+[ $rc -eq 2 ] && [ ! -f "$T/run/bw-session-token" ] && grep -q "VAULT: Unlock window opened on" <<<"$out" && ! grep -q "DRY-RUN" <<<"$out" \
+  && ok "a config file setting VG_DRY_RUN or DRY_RUN changes nothing: real run, blocked" || bad "config dry run honoured: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+rm -f "$T/.config/vault-gate/config"; rm -rf "$T/run/vault-gate.remote-open"
+# Arguments: none (the hook) or exactly --dry-run. Anything else is refused (exit 2) before anything is touched.
+runargs() { PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" HOME="$T" VAULT_GATE_BW="$T/bin/bw" VAULT_GATE_SSH="$T/bin/ssh" VAULT_GATE_MAX_WAIT=1 REMOTE_DESKTOPS="ghost katana wakizashi" bash "$R/vault-gate.sh" "$@" 2>&1; }
+for args in "foo" "--dry-run|extra" "" "x|--dry-run"; do
+  IFS='|' read -r -a av <<<"$args"; [ -z "$args" ] && av=("")   # "" is one empty argument
+  out=$(runargs "${av[@]}"); rc=$?
+  [ $rc -eq 2 ] && grep -q "takes no argument, or only --dry-run" <<<"$out" && ! grep -q "Unlock window\|DRY-RUN" <<<"$out" \
+    && ok "argument(s) [${args//|/ }] (${#av[@]}): refused, exit 2" || bad "argument(s) [${args//|/ }]: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+done
+# A local desktop (a seat0 session) in a dry run: it says so and opens nothing. The stub terminal leaves a mark if
+# run. Skipped where a real /usr/bin/ghostty exists (the script prefers it to anything on PATH).
+if [ -x /usr/bin/ghostty ]; then
+  echo "ok:   local-desktop dry run NOT RUN on this host (a real /usr/bin/ghostty exists; run the suite on a lane host)"
+else
+  mkdir -p "$T/seat"
+  printf '#!/bin/sh\ncase "$1" in list-sessions) printf "2 1000 %%s seat0 1 user - no -\\n" "$USER";; show-session) printf "Name=%%s\\nSeat=seat0\\nType=wayland\\nActive=yes\\n" "$USER";; esac\n' > "$T/seat/loginctl"
+  printf '#!/bin/sh\ntouch "%s/terminal-ran"\n' "$T" > "$T/seat/gnome-terminal"; chmod +x "$T/seat/loginctl" "$T/seat/gnome-terminal"
+  rm -f "$T/terminal-ran"; rm -rf "$T/run/vault-gate.remote-open"
+  out=$(rundry env PATH="$T/seat:$T/bin:$PATH"); rc=$?; sleep 1
+  [ $rc -eq 0 ] && grep -q "DRY-RUN: would open on this desktop" <<<"$out" && [ ! -e "$T/terminal-ran" ] \
+    && ok "local-desktop dry run: says so, opens no terminal" || bad "local-desktop dry run: rc=$rc ran=$([ -e "$T/terminal-ran" ] && echo yes || echo no) out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+  rm -rf "$T/run/vault-gate.remote-open"
+fi
 # MAX_WAIT is seconds by the clock: a slow keyring lookup on every poll (3 s here) must not stretch the wait. Counting
 # polls, MAX_WAIT=3 took about 3 x (3 + 1) s plus the lookup before the wait; by the clock the wait ends after the
 # first poll that passes the deadline.

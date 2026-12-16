@@ -4,11 +4,17 @@
 # If locked, opens Ghostty for interactive unlock, waits for token.
 # Exit 0 = allow command, Exit 2 = block command.
 # Status messages go to stderr so Claude Code sees them.
-# vault-gate.sh --dry-run: say what would be done, touch nothing. Only an explicit argument turns it on (the hook
-# runs this script with none); the environment never does.
+# vault-gate.sh --dry-run: say which window it would open instead of opening one, and leave the cached token alone
+# (it still writes its log and lock state). Only that explicit argument turns it on: the hook runs this script with
+# no argument, and neither the environment nor the config file can (VG_DRY_RUN is set here, first, and readonly).
+# Any other argument is refused.
 
-DRY_RUN=""
-[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+case "$#:${1:-}" in
+    0:) VG_DRY_RUN="" ;;
+    1:--dry-run) VG_DRY_RUN=1 ;;
+    *) echo "BLOCKED: vault-gate.sh takes no argument, or only --dry-run." >&2; exit 2 ;;
+esac
+readonly VG_DRY_RUN
 
 BW="${VAULT_GATE_BW:-$HOME/.npm-global/bin/bw}"   # VAULT_GATE_BW: a stub for tests
 UNLOCK_SCRIPT="$HOME/.claude/scripts/vault-unlock.sh"
@@ -125,7 +131,7 @@ if [ -n "$TOKEN" ]; then
         locked|unauthenticated)
             # A DEFINITE answer from bw with this token: it is stale. Never in a dry run (2026-11-06 13:06: a dry run
             # with a stub bw that said "locked" deleted JP's valid 12:42 token; the window and card that followed were real).
-            if [ -n "$DRY_RUN" ]; then
+            if [ -n "$VG_DRY_RUN" ]; then
                 echo "DRY-RUN: bw says $STATUS for the cached token; a real run would clear it. Nothing touched." >&2
                 exit 0
             fi
@@ -230,7 +236,7 @@ else
             remote_cmd="ssh -t $(printf %q "$(hostname)") bash $(printf %q "$HOME/.claude/scripts/vault-unlock-inline.sh")"
         fi
         open_cmd="systemd-run --user --collect --quiet /usr/bin/ghostty --title='Vault Unlock ($(hostname))' -e $remote_cmd"
-        if [ -n "$DRY_RUN" ]; then
+        if [ -n "$VG_DRY_RUN" ]; then
             echo "DRY-RUN: would open on $desk: $open_cmd" >&2
             rmdir "$LOCK" 2>/dev/null
             exit 0
@@ -278,6 +284,10 @@ else
         done
         export DISPLAY="${DISPLAY:-:0}"
         export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+        if [ -n "$VG_DRY_RUN" ]; then
+            echo "DRY-RUN: would open on this desktop: a terminal running $UNLOCK_SCRIPT" >&2
+            exit 0
+        fi
         [ -d "$LOCK" ] && rm -rf "$LOCK"   # under the flock, and the freshness check above passed: stale
         mkdir "$LOCK" 2>/dev/null && printf '%s' "this desktop" > "$LOCK/desk" && printf 'local' > "$LOCK/card"
         if [ -x /usr/bin/ghostty ]; then
