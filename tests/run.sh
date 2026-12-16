@@ -174,6 +174,13 @@ for args in "foo" "--dry-run|extra" "" "x|--dry-run"; do
   [ $rc -eq 2 ] && grep -q "takes no argument, or only --dry-run" <<<"$out" && ! grep -q "Unlock window\|DRY-RUN" <<<"$out" \
     && ok "argument(s) [${args//|/ }] (${#av[@]}): refused, exit 2" || bad "argument(s) [${args//|/ }]: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
 done
+# A dry run never enters the wait (the wait can clear a token): with an unlock already in progress (a fresh
+# 'unlocking' status) it says so at once and exits, where a real run would wait MAX_WAIT (here 3 s).
+rm -f "$T/run/bw-session-token"; rm -rf "$T/run/vault-gate.remote-open"; printf 'unlocking' > "$T/run/bw-unlock-status"
+s0=$(date +%s); out=$(rundry env VAULT_GATE_MAX_WAIT=3); rc=$?; el=$(( $(date +%s) - s0 ))
+[ $rc -eq 0 ] && grep -q "DRY-RUN: an unlock is already in progress" <<<"$out" && [ "$el" -le 2 ] \
+  && ok "dry run with an unlock in progress: does not wait (${el}s)" || bad "dry run entered the wait: rc=$rc ${el}s out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+rm -f "$T/run/bw-unlock-status"
 # A local desktop (a seat0 session) in a dry run: it says so and opens nothing. The stub terminal leaves a mark if
 # run. Skipped where a real /usr/bin/ghostty exists (the script prefers it to anything on PATH).
 if [ -x /usr/bin/ghostty ]; then

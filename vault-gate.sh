@@ -305,6 +305,13 @@ fi
 
 flock -u 9 2>/dev/null || true   # launch done; other callers may now inspect the lock
 
+# A dry run never waits: the wait can clear a token, and a dry run touches none. (Reached when an unlock already in
+# progress skipped both window branches.)
+if [ -n "$VG_DRY_RUN" ]; then
+    echo "DRY-RUN: an unlock is already in progress; a real run would wait up to ${MAX_WAIT}s for it. Nothing touched." >&2
+    exit 0
+fi
+
 # --- Wait for unlock to complete ---
 
 # MAX_WAIT is seconds by the clock, not a count of polls: a slow poll (a keyring lookup, the CLI's status) used to
