@@ -9,20 +9,38 @@ python3 -I "$R/vault-gate-match.py" --test "$R/tests/match-fixtures.txt" | tail 
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p "$T/bin" "$T/run"; chmod 700 "$T/run"
 # Explicit verdict: the matcher's LAST act prints exactly TRIP (exit 0) or PASS (exit 1) on stdout, so a caller can
 # require the word as well as the exit code.
-verdict() { # label, want-rc, want-out, then the matcher's argv (stdin from $VIN)
-  local l=$1 wr=$2 wo=$3; shift 3; local o rc
-  o=$(printf '%s' "${VIN-}" | python3 -I "$@"); rc=$?
-  [ "$rc" = "$wr" ] && [ "$o" = "$wo" ] && ok "verdict: $l" || bad "verdict: $l (rc=$rc out='$o', want rc=$wr '$wo')"
+verdict() { # label, want-rc, want-stdout (exact bytes; '' = nothing), then the matcher's argv (stdin from $VIN)
+  local l=$1 wr=$2 wo=$3; shift 3; local rc
+  printf '%s' "${VIN-}" | python3 -I "$@" >"$T/v.out" 2>"$T/v.err"; rc=$?
+  printf '%s' "$wo" > "$T/v.want"
+  if [ "$rc" = "$wr" ] && cmp -s "$T/v.out" "$T/v.want" && [ ! -s "$T/v.err" ]; then ok "verdict: $l"
+  else bad "verdict: $l (rc=$rc want $wr; stdout $(od -c "$T/v.out" | head -n 2 | tr -s ' ' | tr '\n' ' '); stderr $(wc -c < "$T/v.err") bytes)"; fi
 }
-VIN='ls -la'          verdict "PASS + exit 1 for a command that does not run the CLI (stdin)" 1 PASS "$R/vault-gate-match.py"
-VIN='bw list items'   verdict "TRIP + exit 0 for a command that runs the CLI (stdin)" 0 TRIP "$R/vault-gate-match.py"
-VIN=''                verdict "TRIP + exit 0 for a command that runs the CLI (argv)" 0 TRIP "$R/vault-gate-match.py" 'bw status'
-VIN=''                verdict "PASS + exit 1 for empty input" 1 PASS "$R/vault-gate-match.py"
-VIN='echo "bw is a word"' verdict "PASS for the CLI's name inside quotes" 1 PASS "$R/vault-gate-match.py"
+nostdout() { # label, want-rc, redirect (full|closed), argv: the verdict cannot be written; rc and stderr as before
+  local l=$1 wr=$2 how=$3; shift 3; local rc
+  if [ "$how" = full ]; then python3 -I "$@" >/dev/full 2>"$T/v.err"; rc=$?; else python3 -I "$@" >&- 2>"$T/v.err"; rc=$?; fi
+  [ "$rc" = "$wr" ] && [ ! -s "$T/v.err" ] && ok "verdict: $l" || bad "verdict: $l (rc=$rc want $wr; stderr $(wc -c < "$T/v.err") bytes)"
+}
+VIN='ls -la'          verdict "PASS + exit 1 for a command that does not run the CLI (stdin)" 1 $'PASS\n' "$R/vault-gate-match.py"
+VIN='bw list items'   verdict "TRIP + exit 0 for a command that runs the CLI (stdin)" 0 $'TRIP\n' "$R/vault-gate-match.py"
+VIN=''                verdict "TRIP + exit 0 for a command that runs the CLI (argv)" 0 $'TRIP\n' "$R/vault-gate-match.py" 'bw status'
+VIN=''                verdict "PASS + exit 1 for empty input" 1 $'PASS\n' "$R/vault-gate-match.py"
+VIN='echo "bw is a word"' verdict "PASS for the CLI's name inside quotes" 1 $'PASS\n' "$R/vault-gate-match.py"
+# Undecodable input stops the matcher before it decides: no verdict word at all, so a caller that requires PASS does
+# not read it as a "no" (the exit code alone would be 1, the same as PASS).
+printf '\xff\xfe ls' | python3 -I "$R/vault-gate-match.py" >"$T/v.out" 2>"$T/v.err"; rc=$?
+[ "$rc" -ne 0 ] && [ ! -s "$T/v.out" ] && ok "verdict: undecodable input prints no verdict (rc=$rc)" \
+  || bad "verdict: undecodable input (rc=$rc, stdout $(wc -c < "$T/v.out") bytes)"
+# stdout that cannot take the word (full, closed): the exit code alone answers, as before, and nothing goes to stderr
+nostdout "stdout full, runs the CLI: exit 0, no stderr" 0 full "$R/vault-gate-match.py" 'bw status'
+nostdout "stdout full, does not: exit 1, no stderr" 1 full "$R/vault-gate-match.py" 'ls -la'
+nostdout "stdout closed, runs the CLI: exit 0, no stderr" 0 closed "$R/vault-gate-match.py" 'bw status'
+nostdout "stdout closed, does not: exit 1, no stderr" 1 closed "$R/vault-gate-match.py" 'ls -la'
 # Control: a matcher that exits 1 before deciding prints no verdict, so the word is what tells the two apart.
 sed 's/^def trips(text: str) -> bool:$/def trips(text: str) -> bool:\n    sys.exit(1)/' "$R/vault-gate-match.py" > "$T/early-exit-match.py"
-grep -q '^    sys.exit(1)$' "$T/early-exit-match.py" || bad "verdict control: the early-exit copy was not made"
-VIN='ls -la'          verdict "control: an early exit 1 prints no verdict" 1 "" "$T/early-exit-match.py"
+grep -q '^    sys.exit(1)$' "$T/early-exit-match.py" && python3 -I -m py_compile "$T/early-exit-match.py" 2>/dev/null \
+  || bad "verdict control: the early-exit copy was not made or does not compile"
+VIN='ls -la'          verdict "control: an early exit 1 prints no verdict (and no stderr)" 1 "" "$T/early-exit-match.py"
 # A stub keyring FIRST on every test PATH: it stores nothing and finds nothing, so no test can reach the real keyring
 # (katana has /usr/bin/secret-tool: without this, the gate's stale-token test and vault-login's login test would read,
 # replace or clear JP's real cached session token; Oracle 2026-11-17).

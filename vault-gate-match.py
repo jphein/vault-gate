@@ -322,6 +322,14 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else sys.stdin.read()
     hit = trips(cmd)
     # The verdict word is the LAST thing printed, after the decision, so a caller can require it with the exit code.
-    sys.stdout.write("TRIP\n" if hit else "PASS\n")
-    sys.stdout.flush()
+    # If stdout cannot take it (full, closed, or absent), the word is dropped and the exit code alone answers, as
+    # before; stdout is pointed at /dev/null so the interpreter's exit flush adds no stderr and no other exit code.
+    try:
+        sys.stdout.write("TRIP\n" if hit else "PASS\n")
+        sys.stdout.flush()
+    except Exception:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        except OSError:
+            pass
     sys.exit(0 if hit else 1)
