@@ -171,7 +171,7 @@ s0=$(date +%s); out=$(run env PATH="$T/slow10:$T/bin:$PATH" VAULT_GATE_MAX_WAIT=
 # wait, exit 2, one line saying why. A leading zero is decimal.
 for mw in 1x '1/0' 99999 -1; do
   rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
-  out=$(run env VAULT_GATE_MAX_WAIT="$mw"); rc=$?
+  out=$(run env VAULT_GATE_MAX_WAIT="$mw" timeout -k 2 30); rc=$?   # 30 s cap: a value taken as a real wait fails, never hangs
   [ $rc -eq 2 ] && grep -q "not a whole number" <<<"$out" && grep -q "timed out after 0s" <<<"$out" \
     && ok "MAX_WAIT '$mw': no wait, blocked (exit 2), said so" || bad "MAX_WAIT '$mw': rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 done
@@ -179,6 +179,32 @@ rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
 out=$(run env VAULT_GATE_MAX_WAIT=01); rc=$?
 [ $rc -eq 2 ] && grep -q "timed out after 1s" <<<"$out" && ! grep -q "not a whole number" <<<"$out" \
   && ok "MAX_WAIT '01' is 1 s (base 10)" || bad "MAX_WAIT 01: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+# The rest of a poll is bounded too: a stale token whose keyring clear hangs (10 s), and a status call that takes 10 s.
+# Before the wait they run unbounded, as before (the clear once: 10 s; the status call twice: 20 s), so the limits
+# are that plus 3 + 1 s and a little: 17 and 27. Unbounded in the wait they would add 10 s more.
+mkdir -p "$T/hangclear" "$T/slowcli"
+printf '#!/bin/sh\ncase "$1" in lookup) echo stale-tok; exit 0 ;; clear) sleep 10; exit 0 ;; store) cat >/dev/null; exit 1 ;; esac\nexit 1\n' > "$T/hangclear/secret-tool"
+printf '#!/bin/sh\ncase "$1" in lookup) echo stale-tok; exit 0 ;; clear) exit 0 ;; store) cat >/dev/null; exit 1 ;; esac\nexit 1\n' > "$T/slowcli/secret-tool"
+printf '#!/bin/sh\nsleep 10\necho %s\n' "'{\"status\":\"locked\"}'" > "$T/slowcli/bw"
+chmod +x "$T/hangclear/secret-tool" "$T/slowcli/secret-tool" "$T/slowcli/bw"
+for c in hangclear slowcli; do
+  rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"; rm -f "$T/run/bw-session-token"
+  if [ "$c" = slowcli ]; then bwx="$T/slowcli/bw"; lim=27; else bwx="$T/bin/bw"; lim=17; fi
+  s0=$(date +%s); out=$(run env PATH="$T/$c:$T/bin:$PATH" VAULT_GATE_BW="$bwx" VAULT_GATE_MAX_WAIT=3); rc=$?; el=$(( $(date +%s) - s0 ))
+  [ $rc -eq 2 ] && grep -q "timed out after 3s" <<<"$out" && [ "$el" -le "$lim" ] \
+    && ok "a poll's $c is bounded by the time left: MAX_WAIT=3, ended in ${el}s" \
+    || bad "a poll's $c ran past the deadline: took ${el}s (limit $lim) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+done
+# A clock reading that is not a number blocks (exit 2, one line), never shell arithmetic: a garbage uptime file, and
+# a missing one with a date that prints nothing.
+printf 'garbage 1\n' > "$T/uptime-bad"; mkdir -p "$T/nodate"; printf '#!/bin/sh\nexit 1\n' > "$T/nodate/date"; chmod +x "$T/nodate/date"
+for c in garbage nodate; do
+  rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
+  if [ "$c" = garbage ]; then out=$(run env VAULT_GATE_UPTIME="$T/uptime-bad" VAULT_GATE_MAX_WAIT=3); rc=$?
+  else out=$(run env PATH="$T/nodate:$T/bin:$PATH" VAULT_GATE_UPTIME="$T/no-such-uptime" VAULT_GATE_MAX_WAIT=3); rc=$?; fi
+  [ $rc -eq 2 ] && grep -q "could not read the clock" <<<"$out" \
+    && ok "clock $c: blocked (exit 2), said so" || bad "clock $c: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+done
 rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
 chmod 755 "$T/run"; out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
 grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && ok "a runtime dir that is not 0700 is refused" || bad "runtime dir check: rc=$rc out=$out"

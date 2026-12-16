@@ -15,9 +15,18 @@ case "$MAX_WAIT" in
     [0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]) MAX_WAIT=$((10#$MAX_WAIT)) ;;
     *) echo "VAULT: VAULT_GATE_MAX_WAIT is not a whole number of seconds (0-9999); not waiting." >&2; MAX_WAIT=0 ;;
 esac
-# Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait.
-if [ -r /proc/uptime ]; then clock_s() { local u _r; read -r u _r < /proc/uptime; echo "${u%%.*}"; }
-else clock_s() { date +%s; }; fi
+# Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait;
+# date +%s only where uptime is missing. VAULT_GATE_UPTIME: another file, for tests.
+UPTIME_FILE="${VAULT_GATE_UPTIME:-/proc/uptime}"
+if [ -r "$UPTIME_FILE" ]; then clock_s() { local u="" _r; read -r u _r < "$UPTIME_FILE" 2>/dev/null; echo "${u%%.*}"; }
+else clock_s() { date +%s 2>/dev/null; }; fi
+# now_left: NOW from the clock and LEFT (seconds to DEADLINE, at least 1). A reading that is not a number blocks the
+# command (exit 2): it is never used in arithmetic. Called directly, never in $( ), so the exit is the script's.
+now_left() {
+    NOW=$(clock_s)
+    case "$NOW" in ''|*[!0-9]*) echo "BLOCKED: vault-gate could not read the clock; try the bw command again." >&2; exit 2 ;; esac
+    LEFT=$(( ${DEADLINE:-NOW} - NOW )); [ "$LEFT" -ge 1 ] || LEFT=1
+}
 
 # D-Bus address needed for secret-tool in shells spawned outside GNOME session
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
@@ -81,12 +90,14 @@ token_read() {   # token_read [secs]: with secs, the keyring lookup is bounded t
 }
 
 token_clear() {   # clear ONLY the value we found stale, under the lock the publisher (vault-unlock.sh) also takes
-    local stale="$1"
+    local stale="$1"   # token_clear <token> [secs]: with secs, each keyring call is bounded to that many seconds
+    local bound=()
+    [ -n "${2:-}" ] && bound=(timeout -k 1 "$2")
     (
         flock -w 5 8 || exit 0
         # clear only the backend(s) that actually hold the stale value: a fresh token in the other one survives
-        if [ "$STORAGE" = "keyring" ] && [ "$(secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)" = "$stale" ]; then
-            secret-tool clear service vault-gate account bw-session 2>/dev/null || true
+        if [ "$STORAGE" = "keyring" ] && [ "$("${bound[@]}" secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)" = "$stale" ]; then
+            "${bound[@]}" secret-tool clear service vault-gate account bw-session 2>/dev/null || true
         fi
         if [ -f "$SESSION_FILE" ] && [ "$(cat "$SESSION_FILE")" = "$stale" ]; then
             rm -f "$SESSION_FILE"
@@ -281,18 +292,19 @@ flock -u 9 2>/dev/null || true   # launch done; other callers may now inspect th
 
 # MAX_WAIT is seconds by the clock, not a count of polls: a slow poll (a keyring lookup, the CLI's status) used to
 # stretch the wait well past MAX_WAIT. The wait now ends at the first check after the deadline, and the poll's keyring
-# lookup and status call are each bounded by the time left (at least 1 s), so the overrun is a few seconds at most.
-# The steps before the wait (the first token check, the desktop probe, opening the window) are outside MAX_WAIT.
-WAIT_START=$(clock_s)
+# lookup, status call and stale-token clear are each bounded by the time left (at least 1 s; the clear's lock wait is
+# 5 s), so the overrun is bounded too. The steps before the wait (the first token check, the desktop probe, opening
+# the window) are outside MAX_WAIT.
+DEADLINE=""
+now_left; WAIT_START=$NOW
 DEADLINE=$((WAIT_START + MAX_WAIT))
 WAITED=0
 NEXT_NOTE=10
 LAST_STATUS=""
-while [ "$(clock_s)" -lt "$DEADLINE" ]; do
-    LEFT=$(( DEADLINE - $(clock_s) )); [ "$LEFT" -ge 1 ] || LEFT=1
+while now_left; [ "$NOW" -lt "$DEADLINE" ]; do
     TOKEN=$(token_read "$LEFT")
     if [ -n "$TOKEN" ]; then
-        LEFT=$(( DEADLINE - $(clock_s) )); [ "$LEFT" -ge 1 ] || LEFT=1
+        now_left
         VERIFY=$(BW_SESSION="$TOKEN" timeout -k 1 "$LEFT" "$BW" status 2>/dev/null \
             | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
             || echo "unknown")
@@ -300,7 +312,7 @@ while [ "$(clock_s)" -lt "$DEADLINE" ]; do
             echo "VAULT: Unlocked successfully. Proceeding." >&2
             exit 0
         fi
-        case "$VERIFY" in locked|unauthenticated) token_clear "$TOKEN" ;; esac   # only a definite bad token is cleared
+        case "$VERIFY" in locked|unauthenticated) now_left; token_clear "$TOKEN" "$LEFT" ;; esac   # only a definite bad token is cleared
     fi
 
     if [ -f "$STATUS_FILE" ]; then
@@ -320,7 +332,7 @@ while [ "$(clock_s)" -lt "$DEADLINE" ]; do
     fi
 
     sleep $POLL_INTERVAL
-    WAITED=$(( $(clock_s) - WAIT_START ))
+    now_left; WAITED=$(( NOW - WAIT_START ))
 
     if [ "$WAITED" -ge "$NEXT_NOTE" ]; then
         echo "VAULT: Still waiting for unlock... (${WAITED}s/${MAX_WAIT}s)" >&2
