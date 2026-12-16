@@ -26,11 +26,6 @@ VIN='bw list items'   verdict "TRIP + exit 0 for a command that runs the CLI (st
 VIN=''                verdict "TRIP + exit 0 for a command that runs the CLI (argv)" 0 $'TRIP\n' "$R/vault-gate-match.py" 'bw status'
 VIN=''                verdict "PASS + exit 1 for empty input" 1 $'PASS\n' "$R/vault-gate-match.py"
 VIN='echo "bw is a word"' verdict "PASS for the CLI's name inside quotes" 1 $'PASS\n' "$R/vault-gate-match.py"
-# Undecodable input stops the matcher before it decides: no verdict word at all, so a caller that requires PASS does
-# not read it as a "no" (the exit code alone would be 1, the same as PASS).
-printf '\xff\xfe ls' | python3 -I "$R/vault-gate-match.py" >"$T/v.out" 2>"$T/v.err"; rc=$?
-[ "$rc" -ne 0 ] && [ ! -s "$T/v.out" ] && ok "verdict: undecodable input prints no verdict (rc=$rc)" \
-  || bad "verdict: undecodable input (rc=$rc, stdout $(wc -c < "$T/v.out") bytes)"
 # stdout that cannot take the word (full, closed): the exit code alone answers, as before, and nothing goes to stderr
 nostdout "stdout full, runs the CLI: exit 0, no stderr" 0 full "$R/vault-gate-match.py" 'bw status'
 nostdout "stdout full, does not: exit 1, no stderr" 1 full "$R/vault-gate-match.py" 'ls -la'

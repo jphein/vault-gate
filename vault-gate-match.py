@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """vault-gate-match.py: does this Bash command RUN the Bitwarden CLI? Exit 0 = yes (gate it), 1 = no.
-The verdict is also printed as the last stdout line: TRIP (exit 0) or PASS (exit 1); a caller should require both.
+The verdict is also printed as the last stdout line: TRIP (exit 0) or PASS (exit 1); a caller should require both. A run
+that decides, can write the word and exits normally prints exactly one; any other run prints none or carries another status.
 
 The hook used to grep for "bw " anywhere in the command text, so a heredoc, a grep pattern or a commit message
 that mentioned the CLI opened the unlock window too (2026-11-06: four lanes, 120 s each). Now `bw` must sit at a
