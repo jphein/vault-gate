@@ -94,27 +94,29 @@ printf '#!/bin/sh\nexit 0\n' > "$T/bin/tmux"; # the real gateway exits 22 withou
 printf '#!/bin/sh\ncase " $* " in *" --who "*) echo "ask abc123def456 filed"; exit 0;; esac\n[ -n "$ASK_WHO" ] && { echo "ask abc123def456 filed"; exit 0; }\necho "ask: add: say who you are with --who <lane> (or ASK_WHO)" >&2; exit 22\n' > "$T/bin/ask"
 chmod +x "$T/bin"/*
 run() { PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" HOME="$T" VAULT_GATE_BW="$T/bin/bw" VAULT_GATE_SSH="$T/bin/ssh" VAULT_GATE_MAX_WAIT=2 REMOTE_DESKTOPS="ghost katana wakizashi" "$@" bash "$R/vault-gate.sh" 2>&1; }
-out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
+# dry run: only the explicit argument turns it on, never the environment (the hook passes no argument)
+rundry() { PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" HOME="$T" VAULT_GATE_BW="$T/bin/bw" VAULT_GATE_SSH="$T/bin/ssh" VAULT_GATE_MAX_WAIT=2 REMOTE_DESKTOPS="ghost katana wakizashi" "$@" bash "$R/vault-gate.sh" --dry-run 2>&1; }
+out=$(rundry env); rc=$?
 grep -q "DRY-RUN: would open on wakizashi: systemd-run --user --collect --quiet /usr/bin/ghostty --title='Vault Unlock ($(hostname))' -e ssh -t $(hostname) tmux attach -t vault-unlock" <<<"$out" && [ $rc -eq 0 ] && ok "headless dry run picks the least idle desktop and would open ghostty via systemd-run" || bad "headless dry run: rc=$rc out=$out"
 # logged OUT (status unauthenticated): the same window path, running vault-login.sh (2026-11-27: before this the hook
 # printed a copy-paste "bw login" line and exited 2 while JP sat at katana with no window; never again)
 printf '#!/bin/sh\necho %s\n' "'{\"status\":\"unauthenticated\"}'" > "$T/bin/bw"; chmod +x "$T/bin/bw"
 mkdir -p "$T/.claude/scripts"; printf '#!/bin/bash\nexit 0\n' > "$T/.claude/scripts/vault-login.sh"; chmod +x "$T/.claude/scripts/vault-login.sh"
-out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
+out=$(rundry env); rc=$?
 [ $rc -eq 0 ] && grep -q "VAULT: not logged in: the window runs vault-login.sh" <<<"$out" && grep -q "DRY-RUN: would open on wakizashi" <<<"$out" \
   && ok "logged out: the unlock window path runs vault-login.sh instead of a copy-paste line" || bad "logged-out window: rc=$rc out=$out"
-rm -f "$T/.claude/scripts/vault-login.sh"; out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
+rm -f "$T/.claude/scripts/vault-login.sh"; out=$(rundry env); rc=$?
 [ $rc -eq 0 ] && grep -q "VAULT: not logged in" <<<"$out" && ok "logged out with no installed copy: the repo's own vault-login.sh beside the hook is the fallback" || bad "logged-out repo fallback: rc=$rc out=$out"
 # neither the installed copy nor one beside the hook (a gate copied away from the repo): a loud refusal naming the installer
 mkdir -p "$T/gate"; cp "$R/vault-gate.sh" "$T/gate/vault-gate.sh"
-out=$(PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" HOME="$T" VAULT_GATE_BW="$T/bin/bw" VAULT_GATE_SSH="$T/bin/ssh" VAULT_GATE_MAX_WAIT=2 REMOTE_DESKTOPS="ghost katana wakizashi" VAULT_GATE_DRY_RUN=1 bash "$T/gate/vault-gate.sh" 2>&1); rc=$?
+out=$(PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" HOME="$T" VAULT_GATE_BW="$T/bin/bw" VAULT_GATE_SSH="$T/bin/ssh" VAULT_GATE_MAX_WAIT=2 REMOTE_DESKTOPS="ghost katana wakizashi" bash "$T/gate/vault-gate.sh" --dry-run 2>&1); rc=$?
 [ $rc -eq 2 ] && grep -q "no vault-login.sh is installed" <<<"$out" && ok "logged out with no vault-login.sh anywhere: a loud refusal naming the installer" || bad "logged-out no-script: rc=$rc out=$out"
 printf '#!/bin/sh\necho %s\n' "'{\"status\":\"locked\"}'" > "$T/bin/bw"; chmod +x "$T/bin/bw"   # back to the locked stub
 mkdir -p "$T/run/vault-gate.remote-open"; printf 'wakizashi' > "$T/run/vault-gate.remote-open/desk"; printf 'abc123def456' > "$T/run/vault-gate.remote-open/card"
 out=$(run env); rc=$?
 grep -q "BLOCKED: unlock pending, card abc123def456: a Vault Unlock window is open on wakizashi" <<<"$out" && [ $rc -eq 2 ] && ok "a fresh lock refuses at once with the card id (exit 2)" || bad "fresh lock: rc=$rc out=$out"
 touch -d '-11 minutes' "$T/run/vault-gate.remote-open"
-out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
+out=$(rundry env); rc=$?
 grep -q "DRY-RUN: would open on wakizashi" <<<"$out" && [ $rc -eq 0 ] && ok "a stale lock (11 min) opens again" || bad "stale lock: rc=$rc out=$out"
 rm -rf "$T/run/vault-gate.remote-open"
 ( run env >"$T/a.out" 2>&1 & run env >"$T/b.out" 2>&1 & wait )
@@ -126,7 +128,7 @@ out=$(run); rc=$?
 grep -q "card unfiled" <<<"$out" && [ "$rc" -eq 2 ] && grep -q "card unfiled: ask add said: ask: rejected: title too long" "$T/run/vault-gate.log" && ok "a refused card leaves the gateway's words in the log and still blocks (rc 2)" || bad "a refused card is silent (log: $(grep -c 'card unfiled: ask add said' "$T/run/vault-gate.log" 2>/dev/null))"
 printf '#!/bin/sh\ncase " $* " in *" --who "*) echo "ask abc123def456 filed"; exit 0;; esac\n[ -n "$ASK_WHO" ] && { echo "ask abc123def456 filed"; exit 0; }\necho "ask: add: say who you are with --who <lane> (or ASK_WHO)" >&2; exit 22\n' > "$T/bin/ask"
 rm -rf "$T/run/vault-gate.remote-open"; printf 'unlocking' > "$T/run/bw-unlock-status"; touch -d '-11 minutes' "$T/run/bw-unlock-status"
-out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
+out=$(rundry env); rc=$?
 grep -q "DRY-RUN: would open on wakizashi" <<<"$out" && [ $rc -eq 0 ] && ok "an abandoned 'unlocking' status older than LOCK_TTL does not block a relaunch" || bad "stale status: rc=$rc out=$out"
 rm -f "$T/run/bw-unlock-status"
 # A present token is never touched unless bw says locked/unauthenticated for it, and never in a dry run (2026-11-06 13:06).
@@ -148,8 +150,51 @@ cat > "$T/bin/bw" <<'S'
 echo '{"status":"locked"}'
 S
 chmod +x "$T/bin/bw"
-out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?; [ $rc -eq 0 ] && [ -f "$T/run/bw-session-token" ] && grep -q "Nothing touched" <<<"$out" && ok "dry run with bw saying locked: token kept" || bad "dry run stale: rc=$rc out=$out"
+out=$(rundry env); rc=$?; [ $rc -eq 0 ] && [ -f "$T/run/bw-session-token" ] && grep -q "Nothing touched" <<<"$out" && ok "dry run with bw saying locked: token kept" || bad "dry run stale: rc=$rc out=$out"
 rm -rf "$T/run/vault-gate.remote-open"; out=$(run env VAULT_GATE_MAX_WAIT=1); rc=$?; [ ! -f "$T/run/bw-session-token" ] && grep -q "Cached token is locked" <<<"$out" && ok "a real run with bw saying locked clears the stale token and opens one window" || bad "real stale: rc=$rc files=$(ls "$T/run" | tr '\n' ' ') out=$out"
+# The environment never turns on a dry run: a hook-shaped call (the PreToolUse JSON on stdin, no argument) with
+# VAULT_GATE_DRY_RUN=1 runs for real: the stale token is cleared, the window opens, nothing says DRY-RUN, it blocks.
+printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"; rm -rf "$T/run/vault-gate.remote-open"
+out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_DRY_RUN=1 VAULT_GATE_MAX_WAIT=1); rc=$?
+[ $rc -eq 2 ] && [ ! -f "$T/run/bw-session-token" ] && grep -q "Cached token is locked" <<<"$out" && grep -q "VAULT: Unlock window opened on" <<<"$out" && ! grep -q "DRY-RUN" <<<"$out" \
+  && ok "VAULT_GATE_DRY_RUN in a hook-shaped call changes nothing: token cleared, window opened, blocked" || bad "env dry run honoured: rc=$rc token=$([ -f "$T/run/bw-session-token" ] && echo kept || echo cleared) out=$(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+rm -rf "$T/run/vault-gate.remote-open"
+# Nor can the config file: it is sourced after the flag is set, and the flag is readonly.
+mkdir -p "$T/.config/vault-gate"; printf 'VG_DRY_RUN=1\nDRY_RUN=1\n' > "$T/.config/vault-gate/config"
+printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"
+out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_MAX_WAIT=1); rc=$?
+[ $rc -eq 2 ] && [ ! -f "$T/run/bw-session-token" ] && grep -q "VAULT: Unlock window opened on" <<<"$out" && ! grep -q "DRY-RUN" <<<"$out" \
+  && ok "a config file setting VG_DRY_RUN or DRY_RUN changes nothing: real run, blocked" || bad "config dry run honoured: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+rm -f "$T/.config/vault-gate/config"; rm -rf "$T/run/vault-gate.remote-open"
+# Arguments: none (the hook) or exactly --dry-run. Anything else is refused (exit 2) before anything is touched.
+runargs() { PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" HOME="$T" VAULT_GATE_BW="$T/bin/bw" VAULT_GATE_SSH="$T/bin/ssh" VAULT_GATE_MAX_WAIT=1 REMOTE_DESKTOPS="ghost katana wakizashi" bash "$R/vault-gate.sh" "$@" 2>&1; }
+for args in "foo" "--dry-run|extra" "" "x|--dry-run"; do
+  IFS='|' read -r -a av <<<"$args"; [ -z "$args" ] && av=("")   # "" is one empty argument
+  out=$(runargs "${av[@]}"); rc=$?
+  [ $rc -eq 2 ] && grep -q "takes no argument, or only --dry-run" <<<"$out" && ! grep -q "Unlock window\|DRY-RUN" <<<"$out" \
+    && ok "argument(s) [${args//|/ }] (${#av[@]}): refused, exit 2" || bad "argument(s) [${args//|/ }]: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+done
+# A dry run never enters the wait (the wait can clear a token): with an unlock already in progress (a fresh
+# 'unlocking' status) it says so at once and exits, where a real run would wait MAX_WAIT (here 3 s).
+rm -f "$T/run/bw-session-token"; rm -rf "$T/run/vault-gate.remote-open"; printf 'unlocking' > "$T/run/bw-unlock-status"
+s0=$(date +%s); out=$(rundry env VAULT_GATE_MAX_WAIT=3); rc=$?; el=$(( $(date +%s) - s0 ))
+[ $rc -eq 0 ] && grep -q "DRY-RUN: an unlock is already in progress" <<<"$out" && [ "$el" -le 2 ] \
+  && ok "dry run with an unlock in progress: does not wait (${el}s)" || bad "dry run entered the wait: rc=$rc ${el}s out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+rm -f "$T/run/bw-unlock-status"
+# A local desktop (a seat0 session) in a dry run: it says so and opens nothing. The stub terminal leaves a mark if
+# run. Skipped where a real /usr/bin/ghostty exists (the script prefers it to anything on PATH).
+if [ -x /usr/bin/ghostty ]; then
+  echo "ok:   local-desktop dry run NOT RUN on this host (a real /usr/bin/ghostty exists; run the suite on a lane host)"
+else
+  mkdir -p "$T/seat"
+  printf '#!/bin/sh\ncase "$1" in list-sessions) printf "2 1000 %%s seat0 1 user - no -\\n" "$USER";; show-session) printf "Name=%%s\\nSeat=seat0\\nType=wayland\\nActive=yes\\n" "$USER";; esac\n' > "$T/seat/loginctl"
+  printf '#!/bin/sh\ntouch "%s/terminal-ran"\n' "$T" > "$T/seat/gnome-terminal"; chmod +x "$T/seat/loginctl" "$T/seat/gnome-terminal"
+  rm -f "$T/terminal-ran"; rm -rf "$T/run/vault-gate.remote-open"
+  out=$(rundry env PATH="$T/seat:$T/bin:$PATH"); rc=$?; sleep 1
+  [ $rc -eq 0 ] && grep -q "DRY-RUN: would open on this desktop" <<<"$out" && [ ! -e "$T/terminal-ran" ] \
+    && ok "local-desktop dry run: says so, opens no terminal" || bad "local-desktop dry run: rc=$rc ran=$([ -e "$T/terminal-ran" ] && echo yes || echo no) out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+  rm -rf "$T/run/vault-gate.remote-open"
+fi
 # MAX_WAIT is seconds by the clock: a slow keyring lookup on every poll (3 s here) must not stretch the wait. Counting
 # polls, MAX_WAIT=3 took about 3 x (3 + 1) s plus the lookup before the wait; by the clock the wait ends after the
 # first poll that passes the deadline.
@@ -220,7 +265,7 @@ out=$(run env VAULT_GATE_UPTIME="$T/uptime-long" VAULT_GATE_MAX_WAIT=0 timeout -
 [ $rc -eq 2 ] && grep -q "could not read the clock" <<<"$out" \
   && ok "an overlong clock reading blocks (exit 2), said so" || bad "clock long: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
-chmod 755 "$T/run"; out=$(run env VAULT_GATE_DRY_RUN=1); rc=$?
+chmod 755 "$T/run"; out=$(rundry env); rc=$?
 grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && ok "a runtime dir that is not 0700 is refused" || bad "runtime dir check: rc=$rc out=$out"
 chmod 700 "$T/run"
 # lane hosts never unlock (2026-11-17 serialhub: no vault CLI, an unlock window opened locally, its script failed, and
