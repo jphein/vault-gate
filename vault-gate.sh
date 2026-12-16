@@ -26,6 +26,13 @@ case "$MAX_WAIT" in
     [0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]) MAX_WAIT=$((10#$MAX_WAIT)) ;;
     *) echo "VAULT: VAULT_GATE_MAX_WAIT is not a whole number of seconds (0-9999); not waiting." >&2; MAX_WAIT=0 ;;
 esac
+# The status calls before the wait are bounded too: a CLI that does not answer in time is an answer that cannot be
+# read, and leads to the unlock window like any other (tests shorten it). Whole seconds 1-999, else the default.
+STATUS_TIMEOUT="${VAULT_GATE_STATUS_TIMEOUT:-15}"
+case "$STATUS_TIMEOUT" in
+    [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
+    *) STATUS_TIMEOUT=15 ;;
+esac
 # Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait;
 # date +%s only where uptime is missing. VAULT_GATE_UPTIME: another file, for tests.
 UPTIME_FILE="${VAULT_GATE_UPTIME:-/proc/uptime}"
@@ -122,30 +129,33 @@ token_clear() {   # clear ONLY the value we found stale, under the lock the publ
 
 TOKEN=$(token_read)
 if [ -n "$TOKEN" ]; then
-    STATUS=$(BW_SESSION="$TOKEN" "$BW" status 2>/dev/null \
+    STATUS=$(BW_SESSION="$TOKEN" timeout -k 1 "$STATUS_TIMEOUT" "$BW" status 2>/dev/null \
         | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
         || echo "unknown")
+    [ -n "$STATUS" ] || STATUS=unknown
     case "$STATUS" in
         unlocked)
             exit 0 ;;
-        locked|unauthenticated)
-            # A DEFINITE answer from bw with this token: it is stale. Never in a dry run (2026-11-06 13:06: a dry run
-            # with a stub bw that said "locked" deleted JP's valid 12:42 token; the window and card that followed were real).
+        *)
+            # locked/unauthenticated is a DEFINITE answer: the token is stale. Any other answer (the CLI missing, a
+            # timeout, output that does not parse) cannot verify the token, so it is treated the same way: only a
+            # verified token lets the command run, and the unlock window is the way back. Never in a dry run
+            # (2026-11-06 13:06: a dry run with a stub bw that said "locked" deleted JP's valid 12:42 token; the
+            # window and card that followed were real).
             if [ -n "$VG_DRY_RUN" ]; then
                 echo "DRY-RUN: bw says $STATUS for the cached token; a real run would clear it. Nothing touched." >&2
                 exit 0
             fi
             token_clear "$TOKEN"
-            echo "VAULT: Cached token is $STATUS, need fresh unlock." >&2 ;;
-        *)
-            # No usable answer (bw missing, network, parse error): the token may be fine. Keep it and let the command run.
-            echo "VAULT: could not verify the cached token (bw status: $STATUS); keeping it." >&2
-            exit 0 ;;
+            case "$STATUS" in
+                locked|unauthenticated) echo "VAULT: Cached token is $STATUS, need fresh unlock." >&2 ;;
+                *) echo "VAULT: could not verify the cached token (bw status: $STATUS); cleared it, need fresh unlock." >&2 ;;
+            esac ;;
     esac
 fi
 
 # Check vault status without a session
-STATUS=$("$BW" status 2>/dev/null \
+STATUS=$(timeout -k 1 "$STATUS_TIMEOUT" "$BW" status 2>/dev/null \
     | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
     || echo "unknown")
 

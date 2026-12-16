@@ -144,7 +144,27 @@ cat > "$T/bin/bw" <<'S'
 echo garbage
 S
 chmod +x "$T/bin/bw"
-out=$(run env); rc=$?; [ $rc -eq 0 ] && [ "$(cat "$T/run/bw-session-token")" = tok-12-42 ] && ok "an unverifiable token (bw answers garbage): exit 0, token kept" || bad "unverifiable token: rc=$rc out=$out"
+# A token the CLI cannot verify is treated like a stale one: cleared, the unlock window opens, the call blocks. Three
+# ways the answer cannot be read: output that does not parse, a status call that does not answer in time, a CLI that
+# cannot run. (A CLI that is not installed at all is refused before the token is looked at: below, the lane-host test.)
+unverified() {  # label, then env for run
+  local l=$1; shift
+  printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"; rm -rf "$T/run/vault-gate.remote-open"
+  local s0; s0=$(date +%s); out=$(run env VAULT_GATE_MAX_WAIT=1 "$@"); rc=$?; el=$(( $(date +%s) - s0 ))
+  [ $rc -eq 2 ] && [ ! -f "$T/run/bw-session-token" ] && grep -q "could not verify the cached token" <<<"$out" && grep -q "VAULT: Unlock window opened on" <<<"$out" && [ "$el" -le 6 ] \
+    && ok "an unverifiable token ($l): cleared, window opened, blocked (${el}s)" || bad "unverifiable token ($l): rc=$rc ${el}s token=$([ -f "$T/run/bw-session-token" ] && echo kept || echo cleared) out=$(tr '\n' ' ' <<<"$out" | cut -c1-250)"
+  rm -rf "$T/run/vault-gate.remote-open"
+}
+unverified "the CLI answers garbage"
+printf '#!/bin/sh\nsleep 8\necho %s\n' "'{\"status\":\"unlocked\"}'" > "$T/bin/bw"; chmod +x "$T/bin/bw"
+unverified "the status call times out" VAULT_GATE_STATUS_TIMEOUT=1
+printf '#!/bin/sh\necho "env: node: No such file or directory" >&2\nexit 127\n' > "$T/bin/bw"; chmod +x "$T/bin/bw"
+unverified "the CLI cannot run (exit 127)"
+printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"
+out=$(run env VAULT_GATE_BW="$T/bin/no-such-cli"); rc=$?
+[ $rc -eq 2 ] && [ -f "$T/run/bw-session-token" ] && ! grep -q "Proceeding" <<<"$out" \
+  && ok "the CLI not installed: refused (exit 2) before the token is looked at" || bad "CLI not installed with a token: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"   # the next tests start from a token
 cat > "$T/bin/bw" <<'S'
 #!/bin/sh
 echo '{"status":"locked"}'
