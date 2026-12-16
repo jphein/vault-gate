@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """vault-gate-match.py: does this Bash command RUN the Bitwarden CLI? Exit 0 = yes (gate it), 1 = no.
-The verdict is also printed as the last stdout line: TRIP (exit 0) or PASS (exit 1); a caller should require both. A run
-that decides, can write the word and exits normally prints exactly one; any other run prints none or carries another status.
+The verdict is also printed as the last stdout line: TRIP (exit 0) or PASS (exit 1); a caller should require both. The exit
+code is always the decision. A run that decides, writes the whole word and exits normally prints exactly one; a stdout
+that takes only part of it, or none, leaves part of the word or nothing, with the same exit code; so a caller that wants
+the word requires it whole and treats anything else as no verdict.
 
 The hook used to grep for "bw " anywhere in the command text, so a heredoc, a grep pattern or a commit message
 that mentioned the CLI opened the unlock window too (2026-11-06: four lanes, 120 s each). Now `bw` must sit at a
@@ -326,6 +328,7 @@ if __name__ == "__main__":
     # If stdout cannot take it (full, closed, or absent), the word is dropped and the exit code alone answers, as
     # before. One unbuffered write straight to fd 1: nothing is left in a buffer for the interpreter's exit flush, and
     # no descriptor is opened, so even a process with none to spare adds no stderr and no other exit code.
+    # A short write (a size limit, say) leaves part of the word; the exit code stays the decision either way.
     try:
         os.write(1, b"TRIP\n" if hit else b"PASS\n")
     except OSError:

@@ -46,6 +46,21 @@ exec(code, {"__name__": "__main__", "__file__": p})
   [ "$rc" -eq "${c##*:}" ] && [ ! -s "$T/v.err" ] && ok "verdict: stdout full, no descriptor to spare, '${c%:*}': exit ${c##*:}, no stderr" \
     || bad "verdict: no descriptor to spare, '${c%:*}' (rc=$rc want ${c##*:}; stderr $(wc -c < "$T/v.err") bytes)"
 done
+# a short write (file size limit 2 bytes, set after compiling): part of the word, the exit code still the decision
+for c in 'bw status:0:TR' 'ls -la:1:PA'; do
+  w=${c#*:}; want_rc=${w%%:*}; want_out=${w#*:}; cmd=${c%%:*}
+  python3 -I -c '
+import os, re, shlex, sys, resource
+p, cmd = sys.argv[1], sys.argv[2]
+code = compile(open(p).read(), p, "exec")
+sys.argv = [p, cmd]
+resource.setrlimit(resource.RLIMIT_FSIZE, (2, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+exec(code, {"__name__": "__main__", "__file__": p})
+' "$R/vault-gate-match.py" "$cmd" >"$T/short.out" 2>"$T/v.err"; rc=$?
+  [ "$rc" -eq "$want_rc" ] && [ "$(cat "$T/short.out")" = "$want_out" ] && [ ! -s "$T/v.err" ] \
+    && ok "verdict: short write, '$cmd': '$want_out' only, exit $want_rc, no stderr" \
+    || bad "verdict: short write, '$cmd' (rc=$rc want $want_rc; out '$(cat "$T/short.out")'; stderr $(wc -c < "$T/v.err") bytes)"
+done
 # Control: a matcher that exits 1 before deciding prints no verdict, so the word is what tells the two apart.
 sed 's/^def trips(text: str) -> bool:$/def trips(text: str) -> bool:\n    sys.exit(1)/' "$R/vault-gate-match.py" > "$T/early-exit-match.py"
 grep -q '^    sys.exit(1)$' "$T/early-exit-match.py" && python3 -I -m py_compile "$T/early-exit-match.py" 2>/dev/null \
