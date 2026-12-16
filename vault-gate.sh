@@ -26,6 +26,13 @@ case "$MAX_WAIT" in
     [0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]) MAX_WAIT=$((10#$MAX_WAIT)) ;;
     *) echo "VAULT: VAULT_GATE_MAX_WAIT is not a whole number of seconds (0-9999); not waiting." >&2; MAX_WAIT=0 ;;
 esac
+# The status calls before the wait are bounded too: a CLI that does not answer in time is an answer that cannot be
+# read, and leads to the unlock window like any other (tests shorten it). Whole seconds 1-999, else the default.
+STATUS_TIMEOUT="${VAULT_GATE_STATUS_TIMEOUT:-15}"
+case "$STATUS_TIMEOUT" in
+    [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
+    *) STATUS_TIMEOUT=15 ;;
+esac
 # Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait;
 # date +%s only where uptime is missing. VAULT_GATE_UPTIME: another file, for tests.
 UPTIME_FILE="${VAULT_GATE_UPTIME:-/proc/uptime}"
@@ -102,6 +109,28 @@ token_read() {   # token_read [secs]: with secs, the keyring lookup is bounded t
     fi
 }
 
+# The parser of the CLI's status output: it reads the raw bytes (a NUL makes the JSON invalid) and prints only an exact
+# known word, so nothing a shell strips afterwards (a trailing newline) can turn another value into one.
+readonly VG_STATUS_PARSE='import json, sys
+try:
+    d = json.loads(sys.stdin.buffer.read())
+except Exception:
+    sys.exit(1)
+s = d.get("status") if isinstance(d, dict) else None
+print(s if s in ("unlocked", "locked", "unauthenticated") else "unknown")'
+
+cli_status() {   # cli_status <secs> [token]: "unlocked", "locked", "unauthenticated" or "unknown"
+    # A word counts only when the CLI itself exited 0 within <secs> AND the parser accepted its output: output followed
+    # by a timeout or a failing exit is not an answer. The CLI's output goes straight into the parser (never through a
+    # shell variable), and the exit status of each side is read from PIPESTATUS.
+    local w
+    w=$( { if [ -n "${2:-}" ]; then BW_SESSION="$2" timeout -k 1 "$1" "$BW" status
+           else timeout -k 1 "$1" "$BW" status; fi; } 2>/dev/null \
+         | python3 -I -c "$VG_STATUS_PARSE" 2>/dev/null
+         s=("${PIPESTATUS[@]}"); [ "${s[0]}" = 0 ] && [ "${s[1]}" = 0 ] ) || w=""
+    case "$w" in unlocked|locked|unauthenticated) echo "$w" ;; *) echo unknown ;; esac
+}
+
 token_clear() {   # clear ONLY the value we found stale, under the lock the publisher (vault-unlock.sh) also takes
     local stale="$1"   # token_clear <token> [secs]: with secs, each keyring call is bounded to that many seconds
     local bound=()
@@ -122,32 +151,31 @@ token_clear() {   # clear ONLY the value we found stale, under the lock the publ
 
 TOKEN=$(token_read)
 if [ -n "$TOKEN" ]; then
-    STATUS=$(BW_SESSION="$TOKEN" "$BW" status 2>/dev/null \
-        | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
-        || echo "unknown")
+    STATUS=$(cli_status "$STATUS_TIMEOUT" "$TOKEN")
+    [ -n "$STATUS" ] || STATUS=unknown
     case "$STATUS" in
         unlocked)
             exit 0 ;;
-        locked|unauthenticated)
-            # A DEFINITE answer from bw with this token: it is stale. Never in a dry run (2026-11-06 13:06: a dry run
-            # with a stub bw that said "locked" deleted JP's valid 12:42 token; the window and card that followed were real).
+        *)
+            # locked/unauthenticated is a DEFINITE answer: the token is stale. Any other answer (the CLI missing, a
+            # timeout, output that does not parse) cannot verify the token, so it is treated the same way: only a
+            # verified token lets the command run, and the unlock window is the way back. Never in a dry run
+            # (2026-11-06 13:06: a dry run with a stub bw that said "locked" deleted JP's valid 12:42 token; the
+            # window and card that followed were real).
             if [ -n "$VG_DRY_RUN" ]; then
                 echo "DRY-RUN: bw says $STATUS for the cached token; a real run would clear it. Nothing touched." >&2
                 exit 0
             fi
             token_clear "$TOKEN"
-            echo "VAULT: Cached token is $STATUS, need fresh unlock." >&2 ;;
-        *)
-            # No usable answer (bw missing, network, parse error): the token may be fine. Keep it and let the command run.
-            echo "VAULT: could not verify the cached token (bw status: $STATUS); keeping it." >&2
-            exit 0 ;;
+            case "$STATUS" in
+                locked|unauthenticated) echo "VAULT: Cached token is $STATUS, need fresh unlock." >&2 ;;
+                *) echo "VAULT: could not verify the cached token (bw status: $STATUS); cleared it, need fresh unlock." >&2 ;;
+            esac ;;
     esac
 fi
 
 # Check vault status without a session
-STATUS=$("$BW" status 2>/dev/null \
-    | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
-    || echo "unknown")
+STATUS=$(cli_status "$STATUS_TIMEOUT")
 
 if [ "$STATUS" = "unauthenticated" ]; then
     # Logged out (a server-side logout, a changed master password, a revoked session): the same window as an unlock,
@@ -329,9 +357,7 @@ while now_left; [ "$NOW" -lt "$DEADLINE" ]; do
     TOKEN=$(token_read "$LEFT")
     if [ -n "$TOKEN" ]; then
         now_left
-        VERIFY=$(BW_SESSION="$TOKEN" timeout -k 1 "$LEFT" "$BW" status 2>/dev/null \
-            | python3 -I -c "import json,sys; print(json.load(sys.stdin).get('status','unknown'))" 2>/dev/null \
-            || echo "unknown")
+        VERIFY=$(cli_status "$LEFT" "$TOKEN")
         if [ "$VERIFY" = "unlocked" ]; then
             echo "VAULT: Unlocked successfully. Proceeding." >&2
             exit 0
