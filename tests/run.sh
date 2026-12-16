@@ -7,6 +7,22 @@ R="$(cd "$(dirname "$0")/.." && pwd)"; fails=0
 bad() { echo "FAIL: $*"; fails=$((fails+1)); }; ok() { echo "ok:   $*"; }
 python3 -I "$R/vault-gate-match.py" --test "$R/tests/match-fixtures.txt" | tail -1 | grep -q '^0 failure' && ok "matcher fixtures" || bad "matcher fixtures"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p "$T/bin" "$T/run"; chmod 700 "$T/run"
+# Explicit verdict: the matcher's LAST act prints exactly TRIP (exit 0) or PASS (exit 1) on stdout, so a caller can
+# require the word as well as the exit code.
+verdict() { # label, want-rc, want-out, then the matcher's argv (stdin from $VIN)
+  local l=$1 wr=$2 wo=$3; shift 3; local o rc
+  o=$(printf '%s' "${VIN-}" | python3 -I "$@"); rc=$?
+  [ "$rc" = "$wr" ] && [ "$o" = "$wo" ] && ok "verdict: $l" || bad "verdict: $l (rc=$rc out='$o', want rc=$wr '$wo')"
+}
+VIN='ls -la'          verdict "PASS + exit 1 for a command that does not run the CLI (stdin)" 1 PASS "$R/vault-gate-match.py"
+VIN='bw list items'   verdict "TRIP + exit 0 for a command that runs the CLI (stdin)" 0 TRIP "$R/vault-gate-match.py"
+VIN=''                verdict "TRIP + exit 0 for a command that runs the CLI (argv)" 0 TRIP "$R/vault-gate-match.py" 'bw status'
+VIN=''                verdict "PASS + exit 1 for empty input" 1 PASS "$R/vault-gate-match.py"
+VIN='echo "bw is a word"' verdict "PASS for the CLI's name inside quotes" 1 PASS "$R/vault-gate-match.py"
+# Control: a matcher that exits 1 before deciding prints no verdict, so the word is what tells the two apart.
+sed 's/^def trips(text: str) -> bool:$/def trips(text: str) -> bool:\n    sys.exit(1)/' "$R/vault-gate-match.py" > "$T/early-exit-match.py"
+grep -q '^    sys.exit(1)$' "$T/early-exit-match.py" || bad "verdict control: the early-exit copy was not made"
+VIN='ls -la'          verdict "control: an early exit 1 prints no verdict" 1 "" "$T/early-exit-match.py"
 # A stub keyring FIRST on every test PATH: it stores nothing and finds nothing, so no test can reach the real keyring
 # (katana has /usr/bin/secret-tool: without this, the gate's stale-token test and vault-login's login test would read,
 # replace or clear JP's real cached session token; Oracle 2026-11-17).

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """vault-gate-match.py: does this Bash command RUN the Bitwarden CLI? Exit 0 = yes (gate it), 1 = no.
+The verdict is also printed as the last stdout line: TRIP (exit 0) or PASS (exit 1); a caller should require both.
 
 The hook used to grep for "bw " anywhere in the command text, so a heredoc, a grep pattern or a commit message
 that mentioned the CLI opened the unlock window too (2026-11-06: four lanes, 120 s each). Now `bw` must sit at a
@@ -319,4 +320,8 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--test":
         sys.exit(run_fixtures(sys.argv[2]))
     cmd = sys.argv[1] if len(sys.argv) > 1 else sys.stdin.read()
-    sys.exit(0 if trips(cmd) else 1)
+    hit = trips(cmd)
+    # The verdict word is the LAST thing printed, after the decision, so a caller can require it with the exit code.
+    sys.stdout.write("TRIP\n" if hit else "PASS\n")
+    sys.stdout.flush()
+    sys.exit(0 if hit else 1)
