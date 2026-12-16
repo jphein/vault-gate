@@ -269,9 +269,15 @@ flock -u 9 2>/dev/null || true   # launch done; other callers may now inspect th
 
 # --- Wait for unlock to complete ---
 
+# MAX_WAIT is seconds by the clock, not a count of polls: a slow poll (a keyring lookup, the CLI's status) used to
+# stretch the wait well past MAX_WAIT and past the hook's own timeout. The wait now ends at the first check after the
+# deadline, so it overruns by at most one poll.
+WAIT_START=$(date +%s)
+DEADLINE=$((WAIT_START + MAX_WAIT))
 WAITED=0
+NEXT_NOTE=10
 LAST_STATUS=""
-while [ $WAITED -lt $MAX_WAIT ]; do
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     TOKEN=$(token_read)
     if [ -n "$TOKEN" ]; then
         VERIFY=$(BW_SESSION="$TOKEN" "$BW" status 2>/dev/null \
@@ -301,10 +307,11 @@ while [ $WAITED -lt $MAX_WAIT ]; do
     fi
 
     sleep $POLL_INTERVAL
-    WAITED=$((WAITED + POLL_INTERVAL))
+    WAITED=$(( $(date +%s) - WAIT_START ))
 
-    if [ $((WAITED % 10)) -eq 0 ] && [ $WAITED -gt 0 ]; then
+    if [ "$WAITED" -ge "$NEXT_NOTE" ]; then
         echo "VAULT: Still waiting for unlock... (${WAITED}s/${MAX_WAIT}s)" >&2
+        NEXT_NOTE=$(( (WAITED / 10 + 1) * 10 ))
     fi
 done
 
