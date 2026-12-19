@@ -78,3 +78,15 @@ tail "$XDG_RUNTIME_DIR/vault-gate.log"  # verify hook fired
 - **Headless means "no seat0 graphical session" (loginctl), never "no gnome-shell"**: familiar's lane compositor is a headless gnome-shell. Test the headless path with `tests/run.sh` (stubs) and `vault-gate.sh --dry-run` (an argument only, never the environment or the config: the hook passes none; it still writes the log and lock state); never open a real window from a test.
 - **The hook matcher is `vault-gate-match.py`**, not a grep; add a fixture for every new tripping/non-tripping shape before changing it.
 
+
+## Borg census (`borg-census.sh`)
+
+What the backup host's Borg archives hold, without opening one: `sudo ./borg-census.sh names` (archive, time, original
+and deduplicated bytes) or `sudo ./borg-census.sh count` (per archive, the count and total bytes of copies of the palace
+database: dumps under the backups dir, and the Postgres data dir it lived in on this host until 2026-05). The pattern is
+a constant in the script; any other argument (a path, a pattern, an
+archive name, a flag, `extract`) is refused with exit 22 before borg runs, and a path is never printed. The repository
+and passphrase come from the backup script's two `export` lines (`BORG_ENV_SCRIPT`, default
+`/usr/local/bin/borg-backup.sh`), read as text, never executed, and go into borg's environment, never argv or output.
+Every borg call runs under `ionice -c3 nice -n 15`. Tests: `tests/borg-census.sh` (a stub borg, a fake passphrase built
+at run time).
