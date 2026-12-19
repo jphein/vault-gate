@@ -84,6 +84,7 @@ rm -f "$t/chmod.pid" "$t/bash.pid"
 for _ in $(seq 100); do [ -s "$t/bash.pid" ] && [ -s "$t/chmod.pid" ] && break; sleep 0.1; done
 left_mid=$(ls -A "$t/run" | grep -c '^\.bw-session-token\.')
 kill -TERM "$(cat "$t/chmod.pid")" "$(cat "$t/bash.pid")" 2>/dev/null; wait
+cat "$t/vu.out" >> "$t/vu.int"; echo "=== end of run" >> "$t/vu.int"   # each interruption run, for the no-echo check below
 [ "$left_mid" = 1 ] && [ "$(cat "$t/int.rc")" = 1 ] && [ "$(cat "$t/run/bw-session-token")" = earlier ] && [ -z "$(ls -A "$t/run" | grep -v '^bw-session-token$')" ] \
   && ! grep -qF "$SECRET" "$t/vu.out" && grep -q Interrupted "$t/vu.out" \
   && ok "vault-unlock-inline: TERM mid-write exits 1, removes the temp file, keeps the earlier token (r2 #2)" || bad "interrupt: mid=$left_mid rc=$(cat "$t/int.rc") left=$(ls -A "$t/run" | tr '\n' ' ')"
@@ -101,6 +102,7 @@ commit_case(){   # $1 = which pids get TERM during the pause
   for _ in $(seq 100); do [ -s "$t/bash.pid" ] && [ -s "$t/mv.pid" ] && break; sleep 0.05; done
   case "$1" in parent) kill -TERM "$(cat "$t/bash.pid")" ;; group) kill -TERM "$(cat "$t/mv.pid")" "$(cat "$t/bash.pid")" ;; esac 2>/dev/null
   wait
+  cat "$t/vu.out" >> "$t/vu.int"; echo "=== end of run" >> "$t/vu.int"
 }
 commit_case parent
 [ "$(cat "$t/int.rc")" = 0 ] && [ "$(cat "$t/run/bw-session-token")" = "$SECRET" ] && grep -q "IS cached" "$t/vu.out" && [ -z "$(ls -A "$t/run" | grep -v '^bw-session-token$')" ] \
@@ -115,7 +117,14 @@ rm -f "$t/hn.count" "$t/bash.pid"; printf 'earlier' > "$t/run/bw-session-token"
 for _ in $(seq 100); do [ -s "$t/bash.pid" ] && break; sleep 0.05; done
 cached_mid=$( [ "$(cat "$t/run/bw-session-token")" = "$SECRET" ] && echo new || echo old )
 kill -TERM "$(cat "$t/bash.pid")" 2>/dev/null; wait
+cat "$t/vu.out" >> "$t/vu.int"; echo "=== end of run" >> "$t/vu.int"
 [ "$cached_mid" = new ] && [ "$(cat "$t/int.rc")" = 0 ] && grep -q "IS cached" "$t/vu.out" && ! grep -q "NOT cached" "$t/vu.out" \
-  && ok "vault-unlock-inline: TERM after the rename reports cached and exits 0 (r5 #1)" || bad "post-commit TERM: mid=$cached_mid rc=$(cat "$t/int.rc")"
-! grep -qF "$SECRET" "$t/vu.out" && ok "vault-unlock-inline: no interruption path echoes the token" || bad "token echoed on interruption"
+  && [ -z "$(ls -A "$t/run" | grep -v '^bw-session-token$')" ] \
+  && ok "vault-unlock-inline: TERM after the rename reports cached, exits 0 and leaves no temp dir (r5 #1; #23 r2 item 5)" \
+  || bad "post-commit TERM: mid=$cached_mid rc=$(cat "$t/int.rc") left=$(ls -A "$t/run" | tr '\n' ' ')"
+# the no-echo check reads EVERY interruption run (#23 r2 item 5): four runs kept, each outcome visible in them
+runs=$(grep -c '^=== end of run$' "$t/vu.int" 2>/dev/null)
+[ "$runs" = 4 ] && grep -q Interrupted "$t/vu.int" && grep -q "IS cached" "$t/vu.int" && grep -q "NOT cached" "$t/vu.int" \
+  && ok "vault-unlock-inline: all 4 interruption runs' output kept for the no-echo check" || bad "interruption outputs kept: runs=$runs (want 4)"
+! grep -qF "$SECRET" "$t/vu.int" && ok "vault-unlock-inline: no interruption path echoes the token" || bad "token echoed on interruption"
 echo "---"; [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"; exit "$fails"
