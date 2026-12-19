@@ -762,6 +762,17 @@ rm -f "$T/run/vault-calls.log"
 out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x VAULT_CALL_LEDGER=0 bash "$R/bw-wrapper.sh" status 2>&1)
 [ ! -e "$T/run/vault-calls.log" ] && ok "wrapper ledger: VAULT_CALL_LEDGER=0 writes nothing" || bad "wrapper ledger off still wrote"
 
+# install.sh never clobbers a non-symlink ~/.local/bin/bw (CLAUDE.md "Don't clobber"): a sandboxed HOME, no hook written
+inst() { HOME="$T/inst" VAULT_GATE_FROM_CLAUDE=1 VAULT_GATE_NO_HOOK=1 bash "$R/install.sh" 2>&1; }
+mkdir -p "$T/inst/.local/bin"; out=$(inst); rc=$?
+[ $rc -eq 0 ] && [ -L "$T/inst/.local/bin/bw" ] && [ "$(readlink "$T/inst/.local/bin/bw")" = "$R/bw-wrapper.sh" ] \
+  && ok "install: no ~/.local/bin/bw → linked to bw-wrapper.sh (positive control)" || bad "install fresh link: rc=$rc out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+rm -f "$T/inst/.local/bin/bw"; printf '#!/bin/sh\necho users-own-shim\n' > "$T/inst/.local/bin/bw"; chmod 755 "$T/inst/.local/bin/bw"
+sum0=$(sha256sum < "$T/inst/.local/bin/bw"); out=$(inst); rc=$?
+[ $rc -eq 0 ] && [ ! -L "$T/inst/.local/bin/bw" ] && [ "$(sha256sum < "$T/inst/.local/bin/bw")" = "$sum0" ] && grep -q "is not a symlink" <<<"$out" \
+  && ok "install: a foreign non-symlink ~/.local/bin/bw is left byte-identical, with a warning" \
+  || bad "install clobbered a foreign bw: rc=$rc link=$([ -L "$T/inst/.local/bin/bw" ] && echo yes) out=$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+
 # vault-unlock-inline.sh (the no-tmux fallback): its own file, every case through a pty
 bash "$R/tests/unlock-inline.sh" > "$T/unlock-inline.out" 2>&1 && ok "unlock-inline: $(grep -c '^ok:' "$T/unlock-inline.out") cases ALL PASS (tests/unlock-inline.sh)" \
   || { bad "unlock-inline: $(grep -c '^FAIL' "$T/unlock-inline.out") failing (tests/unlock-inline.sh)"; grep '^FAIL' "$T/unlock-inline.out" | head -5; }
