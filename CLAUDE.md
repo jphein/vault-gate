@@ -85,8 +85,12 @@ What the backup host's Borg archives hold, without opening one: `sudo ./borg-cen
 and deduplicated bytes) or `sudo ./borg-census.sh count` (per archive, the count and total bytes of copies of the palace
 database: dumps under the backups dir, and the Postgres data dir it lived in on this host until 2026-05). The pattern is
 a constant in the script; any other argument (a path, a pattern, an
-archive name, a flag, `extract`) is refused with exit 22 before borg runs, and a path is never printed. The repository
-and passphrase come from the backup script's two `export` lines (`BORG_ENV_SCRIPT`, default
-`/usr/local/bin/borg-backup.sh`), read as text, never executed, and go into borg's environment, never argv or output.
-Every borg call runs under `ionice -c3 nice -n 15`. Tests: `tests/borg-census.sh` (a stub borg, a fake passphrase built
+archive name, a flag, `extract`) is refused with exit 22 before borg runs. Listings are read as JSON lines, and only two
+numbers per archive are printed, only after every borg call and parser exited 0 (a failure, a warning or a partial
+listing prints nothing on stdout); borg's own stderr is dropped. The repository and passphrase come from the backup
+script's two `export` lines (`BORG_ENV_SCRIPT`, default `/usr/local/bin/borg-backup.sh`), read as text, never executed,
+in a strict form (bare, 'single' or "double" quoted, with no dollar sign, backquote or backslash; anything else exits 3).
+They go into each borg call's own environment only: not into argv, output, a trace or the parsers' environment. Root, or
+the same user, can still read them from the running borg's /proc environ. Every borg call runs under
+`ionice -c3 nice -n 15`. Tests: the census test in `tests/` (a stub borg, a recording python3, a fake passphrase built
 at run time).
