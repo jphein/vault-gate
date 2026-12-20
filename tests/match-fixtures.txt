@@ -149,6 +149,25 @@ refuse|bash -c 'bw unlock --raw > f'
 refuse|bash -c 'bw unlock --raw' > f
 refuse|echo x<NL>bw unlock --raw > f
 refuse|bw unlock --raw > f "unbalanced
+# xreview r1 (PR 33): descriptor copies are followed in order, a group's redirect reaches the unlock inside it,
+# exec sends the rest of the command's stdout, and a parse failure refuses with the redirect BEFORE unlock too.
+refuse|bw unlock --raw 3>token.txt 1>&3
+refuse|bw unlock --raw 2>token.txt 1>&2
+refuse|bw unlock --raw 1>&5
+refuse|exec 5>token.txt; bw unlock --raw >&5
+refuse|(bw unlock --raw) >token.txt
+refuse|( bw unlock --raw ) > token.txt
+refuse|{ bw unlock --raw; } >token.txt
+refuse|{ bw unlock --raw; } &>> token.txt
+refuse|exec >token.txt; bw unlock --raw
+refuse|exec 1>token.txt<NL>bw unlock --raw
+refuse|>token.txt bw unlock --raw "unbalanced
+allow|bw unlock --raw >unused >/dev/null
+allow|bw unlock --raw 3>token.txt
+allow|key=$(bw unlock --raw); printf ok >status.txt
+allow|(bw unlock --raw) 2>err.txt
+allow|{ bw unlock --raw; } | tee f
+allow|exec 2>err.txt; bw unlock --raw
 allow|bw unlock
 allow|bw unlock --raw | tee f
 allow|bw unlock --raw | tee -a f
