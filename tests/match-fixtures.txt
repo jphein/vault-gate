@@ -176,3 +176,14 @@ allow|git commit -m "fix: bw unlock --raw > file is refused" > out.txt
 allow|grep -n 'bw unlock' notes.md > hits.txt
 allow|ssh host 'bw unlock --raw > f'
 allow|cat <<'EOF' > notes.md<NL>bw unlock --raw > f<NL>EOF
+# the lead's vault helpers: key-create, note-from-file, note-prepend (their command shapes only): no unlock, every
+# CLI stage writes into a pipe or a $( ); a pipeline whose last stage writes a file, and create/edit to a file, ALLOW
+allow|n=$(bw list items --search "$name" | jq --arg n "$name" '[.[]|select(.name==$n)]|length')
+allow|openssl rand -hex 32 \<NL>  | jq -R --arg n "$name" '{type:2, secureNote:{type:0}, name:$n, notes:.}' \<NL>  | bw encode \<NL>  | bw create item \<NL>  | jq -r '"\(.id) \(.name)"'
+allow|existing=$(bw list items --search "$name" | jq -r --arg n "$name" '[.[]|select(.name==$n)]|length')
+allow|bw get template item \<NL>  | jq --arg n "$name" --arg c "$content" '.type=2 | .name=$n | .notes=$c' \<NL>  | bw encode \<NL>  | bw create item \<NL>  | jq -r '.id'
+allow|bw get item "$id" \<NL>  | jq --arg l "$line" '.notes = ($l + "\n" + (.notes // ""))' \<NL>  | bw encode \<NL>  | bw edit item "$id" \<NL>  | jq -r '"marked: \(.name) rev=\(.revisionDate)"'
+allow|bw get template item | jq '.name=$n' | bw encode | bw create item | jq -r '.id' > out
+allow|bw get template item \<NL>  | jq '.name=$n' \<NL>  | bw encode \<NL>  | bw create item \<NL>  | jq -r '.id' > out
+allow|bw create item > f
+allow|bw get item "$id" | jq '.' | bw encode | bw edit item "$id" > f

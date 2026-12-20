@@ -32,4 +32,20 @@ W status > "$T/st.out" 2>/dev/null; rc=$?
 [ $rc -eq 0 ] && [ "$(cat "$T/st.out")" = real-cli-ran ] && ok "wrapper: another subcommand with stdout to a file runs the CLI" || bad "wrapper status > file: rc=$rc"
 W get password "unlock" > "$T/st.out" 2>/dev/null; rc=$?
 [ $rc -eq 0 ] && [ "$(cat "$T/st.out")" = real-cli-ran ] && ok "wrapper: the word unlock as an argument, not the subcommand, runs the CLI" || bad "wrapper unlock-as-arg: rc=$rc"
+# The lead's vault helpers, by their command shapes (no unlock; every CLI stage writes into a pipe or a $( )). The
+# stub CLI here drains its input before it answers (a stub that ignored it would kill the stage writing into it with
+# SIGPIPE, 141, now and then), and the first stage reads /dev/null; cat stands in for jq. Each stage exits 0.
+mkdir -p "$T/hh/.npm-global/bin"; printf '#!/bin/sh\ncat >/dev/null\necho real-cli-ran\n' > "$T/hh/.npm-global/bin/bw"
+chmod +x "$T/hh/.npm-global/bin/bw"
+H() { PATH="$T/bin:$PATH" HOME="$T/hh" BW_SESSION=x VAULT_CALL_LEDGER=0 bash "$R/bw-wrapper.sh" "$@"; }
+n=$(H list items --search "x" </dev/null 2>"$T/h.err" | cat); rc=$?
+[ $rc -eq 0 ] && [ "$n" = real-cli-ran ] && [ ! -s "$T/h.err" ] && ok "helper key-create: list items captured in \$( ) through a pipe runs the CLI" || bad "key-create list: rc=$rc n=$n"
+rm -f "$T/h.out"; H get template item </dev/null 2>>"$T/h.err" | cat | H encode 2>>"$T/h.err" | H create item 2>>"$T/h.err" | cat > "$T/h.out"; ps=("${PIPESTATUS[@]}")
+[ "${ps[*]}" = "0 0 0 0 0" ] && [ "$(cat "$T/h.out")" = real-cli-ran ] && [ ! -s "$T/h.err" ] \
+  && ok "helper note-from-file: template | encode | create item, the pipeline's stdout to a file, runs every stage" || bad "note-from-file: status=${ps[*]} out=$(cat "$T/h.out")"
+rm -f "$T/h.out"; H create item </dev/null > "$T/h.out" 2>>"$T/h.err"; rc=$?
+[ $rc -eq 0 ] && [ "$(cat "$T/h.out")" = real-cli-ran ] && [ ! -s "$T/h.err" ] && ok "helper key-create: create item with its own stdout to a file runs the CLI (not unlock)" || bad "create > file: rc=$rc"
+rm -f "$T/h.out"; H get item "id" </dev/null 2>>"$T/h.err" | cat | H encode 2>>"$T/h.err" | H edit item "id" > "$T/h.out" 2>>"$T/h.err"; ps=("${PIPESTATUS[@]}")
+[ "${ps[*]}" = "0 0 0 0" ] && [ "$(cat "$T/h.out")" = real-cli-ran ] && [ ! -s "$T/h.err" ] \
+  && ok "helper note-prepend: get item | encode | edit item, edit's stdout to a file, runs every stage" || bad "note-prepend: status=${ps[*]} out=$(cat "$T/h.out")"
 echo "---"; [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"; exit "$fails"

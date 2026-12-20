@@ -12,7 +12,8 @@ checks() {   # rc 0 when both pass on the copy
   python3 -I "$W/c/vault-gate-match.py" --test "$W/c/tests/match-fixtures.txt" > "$W/fx.out" 2>&1 || return 1
   UNLOCK_REDIRECT_ROOT="$W/c" bash "$W/c/tests/unlock-redirect.sh" > "$W/wr.out" 2>&1
 }
-copy; if checks; then echo "  ok: the unchanged copy passes"; else echo "  FAIL: the unchanged copy fails"; bad=1; fi
+copy; if checks; then echo "  ok: the unchanged copy passes"
+else echo "  FAIL: the unchanged copy fails: $(cat "$W/fx.out" "$W/wr.out" 2>/dev/null | grep -m3 'FAIL' | tr '\n' ' ' | cut -c1-300)"; bad=1; fi
 mut() {   # mut NAME FILE OLD NEW
   n=$((n + 1)); copy
   OLD=$3 NEW=$4 python3 -I -c 'import os, sys
