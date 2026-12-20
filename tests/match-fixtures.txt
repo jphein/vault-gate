@@ -162,6 +162,25 @@ refuse|{ bw unlock --raw; } &>> token.txt
 refuse|exec >token.txt; bw unlock --raw
 refuse|exec 1>token.txt<NL>bw unlock --raw
 refuse|>token.txt bw unlock --raw "unbalanced
+# xreview r2 (PR 33): scope the matcher cannot follow (subshells, groups across lines, compound commands, functions,
+# exec inside a subshell) is judged as a whole and refuses when any redirect may put stdout on a file; <> opens an
+# output; N>&M- closes M. Over-refusing a scoped text is intended (the caller rewrites with a pipe to tee).
+refuse|exec >f; (exec >/dev/null); bw unlock --raw
+refuse|exec >f; x=$(exec >/dev/null); bw unlock --raw
+refuse|(<NL>  bw unlock --raw<NL>) >f
+refuse|{<NL>  bw unlock --raw<NL>} >f
+refuse|if true; then bw unlock --raw; fi >f
+refuse|while bw unlock --raw; do break; done >f
+refuse|for x in once; do bw unlock --raw; done >f
+refuse|f(){ bw unlock --raw; }; f >f
+refuse|bw unlock --raw 1<>f
+refuse|exec 1<>f; bw unlock --raw
+refuse|exec 3>f; exec 1>&3-; bw unlock --raw
+refuse|{ bw unlock --raw >/dev/null; } >f
+allow|exec 1>/dev/null; exec 2>&1-; bw unlock --raw
+allow|bw unlock --raw <>/dev/null
+allow|if true; then bw unlock --raw; fi 2>err.txt
+allow|for x in once; do bw unlock --raw | tee f; done
 allow|bw unlock --raw >unused >/dev/null
 allow|bw unlock --raw 3>token.txt
 allow|key=$(bw unlock --raw); printf ok >status.txt
