@@ -109,3 +109,66 @@ pass|X="$(echo "(" <NL>)"; echo done
 trip|X="$(echo "(" <NL>)"<NL>bw status
 trip|(bw status;)
 trip|true;bw status
+# Unlock with its stdout sent to a file (Flow 8e17a741): `vault-gate-match.py --refuse` says REFUSE (exit 0) or ALLOW (exit 1).
+# refuse = an unlock whose stdout goes to a file; allow = a command that runs the CLI but must not be refused.
+# Every trip|/pass| line above and every sample must ALLOW as well (run_fixtures checks both).
+refuse|bw unlock > f
+refuse|bw unlock --raw > f
+refuse|bw unlock --raw >> f
+refuse|bw unlock --raw 1> f
+refuse|bw unlock --raw 1>> f
+refuse|bw unlock --raw >| f
+refuse|bw unlock --raw &> f
+refuse|bw unlock --raw &>> f
+refuse|bw unlock --raw >f
+refuse|bw unlock --raw >>"$HOME/token"
+refuse|bw unlock --raw > "$HOME/.cache/token"
+refuse|bw unlock --raw > $OUT
+refuse|bw unlock --raw > ${OUT}
+refuse|bw unlock --raw 2>&1 > f
+refuse|bw unlock --raw >&f
+refuse|> f bw unlock --raw
+refuse|bw > f unlock --raw
+refuse|bw --nointeraction unlock > f
+refuse|bw --session x unlock > f
+refuse|bw --raw unlock > f
+refuse|echo "$(bw unlock --raw)" > f
+refuse|X=$(bw unlock --raw) > f
+refuse|cd ~ && bw unlock --raw > f
+refuse|echo a; bw unlock > f
+refuse|cat pw | bw unlock --raw > f
+refuse|true || bw unlock --raw >> f
+refuse|sudo bw unlock --raw > f
+refuse|timeout 60 bw unlock --raw > f
+refuse|BW_SESSION= bw unlock --raw > f
+refuse|~/.npm-global/bin/bw unlock --raw > f
+refuse|BW=~/.npm-global/bin/bw; "$BW" unlock --raw > f
+refuse|bash -c 'bw unlock --raw > f'
+refuse|bash -c 'bw unlock --raw' > f
+refuse|echo x<NL>bw unlock --raw > f
+refuse|bw unlock --raw > f "unbalanced
+allow|bw unlock
+allow|bw unlock --raw | tee f
+allow|bw unlock --raw | tee -a f
+allow|bw unlock 2> f
+allow|bw unlock --raw 2>> f
+allow|bw unlock > /dev/null
+allow|bw unlock --raw >/dev/null
+allow|bw unlock 2>&1
+allow|bw unlock --raw 2>&1 | tee f
+allow|bw unlock >&2
+allow|bw unlock 1>&2
+allow|bw unlock; echo x > f
+allow|bw unlock && echo x > f
+allow|bw unlock --raw | cat > f
+allow|bw status > f
+allow|bw get password x > f
+allow|bw list items >> f
+allow|bw sync &> f
+allow|echo unlock > f
+allow|echo "bw unlock > f"
+allow|printf '%s\n' 'bw unlock --raw > f'
+allow|git commit -m "fix: bw unlock --raw > file is refused" > out.txt
+allow|grep -n 'bw unlock' notes.md > hits.txt
+allow|ssh host 'bw unlock --raw > f'
+allow|cat <<'EOF' > notes.md<NL>bw unlock --raw > f<NL>EOF
