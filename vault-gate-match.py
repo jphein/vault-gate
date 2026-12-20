@@ -228,10 +228,16 @@ def head_is_bw(words: list, lits: list) -> bool:
 # file). Enforcement at run time is bw-wrapper.sh; this is the parse-time answer (`--refuse`), for the hook.
 MODE = ["trip"]          # "refuse" while refuses() runs
 OUT_FILE = [False]       # the enclosing command already sends stdout to a file
+EXEC_FDS: dict = {}      # descriptors an earlier `exec >f` / `exec 5>f` in the same command text set (fd -> state)
 DUP = "\x10"             # >& (a descriptor copy) after norm_redirs, so the lexer does not split on its &
-STDOUT_OP = re.compile(r"^(1?)(>>|>)(.*)$", re.S)
+FD_OP = re.compile(r"^([0-9]*)(>>|>)(.*)$", re.S)
 NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1", "/dev/fd/2"}
-UNLOCK_LOOSE = re.compile(r"\bunlock\b[\s\S]*>")      # the fail-closed fallback: unlock, then a > anywhere after it
+UNLOCK_WORD = re.compile(r"\bunlock\b")
+
+
+def unlock_loose(text: str) -> bool:
+    """The fail-closed fallback after a parser failure: the word unlock and a > anywhere, before or after it."""
+    return bool(UNLOCK_WORD.search(text)) and ">" in text
 
 
 def norm_redirs(code: str) -> str:
@@ -242,23 +248,83 @@ def norm_redirs(code: str) -> str:
     return re.sub(r"(?<=[^\s\d<>&\x10])>", " >", code)
 
 
-def stdout_to_file(raw: list, lits: list) -> bool:
-    """Does this stage send its stdout (fd 1) to a file? raw are the lexer's words (single-quoted text still a
-    placeholder, so a quoted '>f' is never an operator)."""
-    i = 0
+def inherited(fd: int) -> str:
+    """A descriptor's state before this stage's own redirects: what an earlier exec set, else stdout and stderr are
+    the caller's (safe) and any other descriptor is unknown (it may be a file opened before this command)."""
+    return EXEC_FDS.get(fd, "safe" if fd in (1, 2) else "unknown")
+
+
+def fd_table(raw: list, lits: list) -> tuple:
+    """Apply this stage's output redirects IN ORDER, as bash does, and return (table, other) where table maps each
+    descriptor a redirect set to "file", "safe" or "unknown", and other counts the words that are not redirects.
+    raw are the lexer's words (single-quoted text still a placeholder, so a quoted '>f' is never an operator)."""
+    fds, other, i = {}, 0, 0
     while i < len(raw):
-        m = STDOUT_OP.match(raw[i])
-        if m:
-            target = m.group(3)
-            if not target:
-                target = raw[i + 1] if i + 1 < len(raw) else ""   # no operand at all: fail closed (a file)
-                i += 1
-            if target.startswith(DUP):
-                t = target[1:]
-                if t and not re.fullmatch(r"[0-9]+-?|-", t) and unquote(t, lits) not in NOT_A_FILE:
-                    return True                                   # >&word: stdout and stderr to the file word
-            elif unquote(target, lits) not in NOT_A_FILE:
-                return True
+        w = raw[i]
+        m = FD_OP.match(w)
+        if not m:
+            if REDIR.match(w):                                    # an input redirect and its operand
+                i += 2; continue
+            if REDIR_WORD.match(w) or w.startswith("<"):
+                i += 1; continue
+            other += 1; i += 1; continue
+        fd = int(m.group(1)) if m.group(1) else 1
+        target = m.group(3)
+        if not target:
+            target = raw[i + 1] if i + 1 < len(raw) else ""       # no operand at all: fail closed (a file)
+            i += 1
+        if target.startswith(DUP):
+            t = target[1:].rstrip("-") if target[1:] != "-" else "-"
+            if t == "-":
+                fds[fd] = "safe"                                  # N>&- closes it: nothing is written through it
+            elif re.fullmatch(r"[0-9]+", t):
+                src = int(t)
+                fds[fd] = fds.get(src, inherited(src))            # N>&M copies M's state as it is NOW
+            else:                                                 # >&word: stdout and stderr to the word
+                v = "safe" if unquote(t, lits) in NOT_A_FILE else "file"
+                fds[fd] = v
+                if fd == 1:
+                    fds[2] = v
+        else:
+            fds[fd] = "safe" if unquote(target, lits) in NOT_A_FILE else "file"
+        i += 1
+    return fds, other
+
+
+def stdout_to_file(raw: list, lits: list) -> bool:
+    """Does this stage's stdout (fd 1), after all its redirects in order, reach a file or a descriptor of unknown
+    target?"""
+    fds, _ = fd_table(raw, lits)
+    return fds.get(1, inherited(1)) in ("file", "unknown")
+
+
+def exec_redirs(raw: list, lits: list) -> bool:
+    """`exec` with redirects only: its descriptors hold for the rest of the command text. True when it was one."""
+    if not raw or raw[0] != "exec":
+        return False
+    fds, other = fd_table(raw[1:], lits)
+    if other:
+        return False                                              # exec runs a command: judged as a stage
+    EXEC_FDS.update(fds)
+    return True
+
+
+def group_out(logical: str, lits: list) -> bool:
+    """A group's own redirect, `( … ) >f` or `{ …; } >f`, is the stdout of every command inside it: True when a
+    group closer is followed only by redirects that send stdout to a file."""
+    lex = shlex.shlex(logical, posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    toks, groups = list(lex), []
+    i = 0
+    while i < len(toks):
+        if toks[i] in (")", "}"):
+            j, words = i + 1, []
+            while j < len(toks) and toks[j] not in (";", "&&", "||", "|", "&", "(", ")", ";;", "|&"):
+                words.append(toks[j]); j += 1
+            if words:
+                fds, other = fd_table(words, lits)
+                if not other and fds.get(1, "safe") in ("file", "unknown"):
+                    return True
         i += 1
     return False
 
@@ -279,6 +345,8 @@ def subcommand(words: list, i: int) -> str:
 
 
 def stage_refuses(raw: list, lits: list) -> bool:
+    if exec_redirs(raw, lits):
+        return False
     h = head_scan(raw, lits)
     if h is None:
         return False
@@ -293,7 +361,23 @@ def stage_refuses(raw: list, lits: list) -> bool:
 
 
 def line_out_to_file(code: str, lits: list) -> bool:
-    return any(stdout_to_file(words, lits) for words in split_commands(norm_redirs(code)))
+    """A $( ) on this line: its output reaches a file when the stage that HOLDS the substitution sends stdout to a
+    file (`X=$(…) > f`, `echo "$(…)" > f`), not when some other command on the line does. A line whose stages
+    cannot be matched to the placeholder falls back to any stage (fail closed)."""
+    stages_ = list(split_commands(norm_redirs(code)))
+    holders = [w for w in stages_ if any("_SUB_" in t for t in w)]
+    return any(stdout_to_file(words, lits) for words in (holders or stages_)) or group_out(norm_redirs(code), lits)
+
+
+def judge_logical(logical: str, lits: list) -> bool:
+    """Judge each stage of one logical line; in refuse mode a group's own stdout redirect covers the whole line."""
+    if MODE[0] != "refuse":
+        return any(stage_hit(words, lits) for words in stages(logical))
+    saved = OUT_FILE[0]; OUT_FILE[0] = saved or group_out(norm_redirs(logical), lits)
+    try:
+        return any(stage_hit(words, lits) for words in stages(logical))
+    finally:
+        OUT_FILE[0] = saved
 
 
 def stage_hit(words: list, lits: list) -> bool:
@@ -353,9 +437,8 @@ def _trips(text: str) -> bool:
             line = rest
             if not line.strip() and state == "n":
                 logical, buf = "\n".join(buf), []
-                for words in stages(logical):
-                    if stage_hit(words, lits):
-                        return True
+                if judge_logical(logical, lits):
+                    return True
                 tags.extend(pending); pending = []
                 continue
         code, nq, state, subs, heredocs = scan(line, state, lits)
@@ -380,9 +463,8 @@ def _trips(text: str) -> bool:
         if state == "d":
             continue                                      # the quoted word goes on next line
         logical, buf = "\n".join(buf), []
-        for words in stages(logical):
-            if stage_hit(words, lits):
-                return True
+        if judge_logical(logical, lits):
+            return True
         tags.extend(pending); pending = []
     if state != "n":
         raise ValueError("unbalanced quote")
@@ -399,15 +481,20 @@ def trips(text: str) -> bool:
 
 def refuses(text: str) -> bool:
     """Refuse mode: True when the command runs an unlock whose stdout is a file. A parser failure fails closed:
-    the word unlock with a > anywhere after it refuses."""
+    the word unlock and a > anywhere in the text refuse."""
     saved = MODE[0]; MODE[0] = "refuse"
+    fds = dict(EXEC_FDS)                                   # an inner string (bash -c, eval) inherits the descriptors;
+    if saved != "refuse":                                  # its own exec does not reach the outer command
+        fds = {}
+        EXEC_FDS.clear()
     BW_VARS.clear()
     try:
         return _trips(text)
     except Exception:
-        return bool(UNLOCK_LOOSE.search(text))
+        return unlock_loose(text)
     finally:
         MODE[0] = saved
+        EXEC_FDS.clear(); EXEC_FDS.update(fds)
 
 
 def run_fixtures(path: str) -> int:
