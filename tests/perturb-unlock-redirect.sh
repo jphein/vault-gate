@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# perturb-unlock-redirect.sh: the unlock-to-a-file checks (Flow 8e17a741) must be able to go red. Each mutant edits a
+# COPY of vault-gate-match.py or bw-wrapper.sh (one at a time, never the tree in place); the copy's matcher fixtures
+# and tests/unlock-redirect.sh then run against it. A mutant whose text is not found exactly once FAILS this runner.
+#   tests/perturb-unlock-redirect.sh
+set -uo pipefail
+R="$(cd "$(dirname "$0")/.." && pwd)"
+W=$(mktemp -d "${TMPDIR:-/tmp}/perturb-vur.XXXXXX"); trap 'rm -rf -- "${W:?}"' EXIT
+bad=0; n=0
+copy() { rm -rf "$W/c"; mkdir -p "$W/c"; cp "$R/vault-gate-match.py" "$R/bw-wrapper.sh" "$W/c/"; cp -r "$R/tests" "$W/c/tests"; }
+checks() {   # rc 0 when both pass on the copy
+  python3 -I "$W/c/vault-gate-match.py" --test "$W/c/tests/match-fixtures.txt" > "$W/fx.out" 2>&1 || return 1
+  UNLOCK_REDIRECT_ROOT="$W/c" bash "$W/c/tests/unlock-redirect.sh" > "$W/wr.out" 2>&1
+}
+copy; if checks; then echo "  ok: the unchanged copy passes"; else echo "  FAIL: the unchanged copy fails"; bad=1; fi
+mut() {   # mut NAME FILE OLD NEW
+  n=$((n + 1)); copy
+  OLD=$3 NEW=$4 python3 -I -c 'import os, sys
+p = sys.argv[1]; s = open(p).read(); o = os.environ["OLD"]
+if s.count(o) != 1: sys.exit(3)
+open(p, "w").write(s.replace(o, os.environ["NEW"]))' "$W/c/$2"
+  case $? in
+    0) if checks; then echo "  FAIL: $1 survives"; bad=1
+       else echo "  ok: $1 is caught ($(cat "$W/fx.out" "$W/wr.out" 2>/dev/null | grep -m1 '^FAIL' | cut -c1-80))"; fi ;;
+    *) echo "  FAIL: $1 NOT APPLIED (text not found exactly once)"; bad=1 ;;
+  esac
+}
+M=vault-gate-match.py; B=bw-wrapper.sh
+# the matcher's parse-time answer
+mut "&> and &>> not rewritten"           $M '.replace("&>>", " >>").replace("&>", " >")' ''
+mut ">| not rewritten"                    $M '.replace(">|", ">")' ''
+mut ">& not kept as a copy"               $M '.replace(">&", ">" + DUP)' ''
+mut "a glued > not split off"             $M '    return re.sub(r"(?<=[^\s\d<>&\x10])>", " >", code)' '    return code'
+mut "/dev/null taken as a file"           $M 'NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1", "/dev/fd/2"}' 'NOT_A_FILE = set()'
+mut "stderr counted as stdout"            $M 'STDOUT_OP = re.compile(r"^(1?)(>>|>)(.*)$", re.S)' 'STDOUT_OP = re.compile(r"^([0-9]?)(>>|>)(.*)$", re.S)'
+mut ">&word not a file"                   $M '                    return True                                   # >&word' '                    return False                                  # >&word'
+mut "the subcommand not checked"          $M '        return out and subcommand(h[2], h[1]) == "unlock"' '        return out'
+mut "the redirect not checked"            $M '    out = OUT_FILE[0] or stdout_to_file(raw, lits)' '    out = True'
+mut "a -c string does not inherit stdout" $M '    saved = OUT_FILE[0]; OUT_FILE[0] = out ' '    saved = OUT_FILE[0]; OUT_FILE[0] = OUT_FILE[0] '
+mut "a \$( ) does not see its line's >"   $M 'OUT_FILE[0] = saved or line_out_to_file(code, lits)' 'OUT_FILE[0] = saved'
+mut "a parse failure fails open"          $M '        return bool(UNLOCK_LOOSE.search(text))' '        return False'
+mut "options before unlock not skipped"   $M '        if REDIR_WORD.match(w) or w.startswith("-"):' '        if REDIR_WORD.match(w):'
+mut "--session's value read as the verb"  $M '        if w == "--session":
+            j += 2; continue' '        if w == "--session":
+            j += 1; continue'
+mut "a redirect before the verb not skipped" $M '        if REDIR.match(w):
+            j += 2; continue
+        if REDIR_WORD' '        if REDIR_WORD'
+# the wrapper's run-time refusal
+mut "wrapper: every unlock refused (fd 1 not checked)" $B '[ "$__sub" = unlock ] && [ -f "/proc/$$/fd/1" ]' '[ "$__sub" = unlock ]'
+mut "wrapper: any subcommand refused"     $B '[ "$__sub" = unlock ] && [ -f "/proc/$$/fd/1" ]' '[ -f "/proc/$$/fd/1" ]'
+mut "wrapper: options read as the verb"   $B '    case "$__w" in --session) __skip=1; continue ;; -*) continue ;; esac' '    case "$__w" in --session) __skip=1; continue ;; esac'
+mut "wrapper: refusal exits 0"            $B 'the gate'"'"'s own unlock window do it." >&2
+    exit 2' 'the gate'"'"'s own unlock window do it." >&2
+    exit 0'
+mut "wrapper: the message drops the tee form" $B 'Keep the terminal and copy the output with tee (unlock --raw | tee <file>), or' 'Keep the terminal, or'
+echo "perturb-unlock-redirect: $n mutants, problems=$bad"
+exit "$bad"

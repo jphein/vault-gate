@@ -121,6 +121,8 @@ refuse|bw unlock --raw >| f
 refuse|bw unlock --raw &> f
 refuse|bw unlock --raw &>> f
 refuse|bw unlock --raw >f
+refuse|bw unlock --raw>f
+refuse|bw unlock>>f
 refuse|bw unlock --raw >>"$HOME/token"
 refuse|bw unlock --raw > "$HOME/.cache/token"
 refuse|bw unlock --raw > $OUT
@@ -154,6 +156,8 @@ allow|bw unlock 2> f
 allow|bw unlock --raw 2>> f
 allow|bw unlock > /dev/null
 allow|bw unlock --raw >/dev/null
+allow|bw unlock --raw >| /dev/null
+allow|bw unlock --raw>/dev/null
 allow|bw unlock 2>&1
 allow|bw unlock --raw 2>&1 | tee f
 allow|bw unlock >&2

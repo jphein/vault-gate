@@ -11,7 +11,7 @@ A Claude Code hook that auto-unlocks your Vaultwarden vault when a `bw` command 
 - **Claude Code hook format is stdin-JSON (not env vars).** Migrating from old `$CLAUDE_TOOL_INPUT` to `jq -r '.tool_input.command'` is a known pain point. Don't revert to env vars.
 - **Display env is not inherited.** When spawning Ghostty from a hook, import `DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` from the running Ghostty PID. Without this, the unlock window silently fails.
 - **Absolute paths everywhere.** Hook shells may not inherit `~/.npm-global/bin`. Use `$HOME/.npm-global/bin/bw` and `/usr/bin/ghostty` (native apt ghostty since 2026-08-26; the snap and the wsh/WaveTerm launcher branch are gone).
-- **Don't redirect `bw unlock --raw > file`.** Swallows the password prompt. Use `bw unlock` with `tee` to capture output while keeping the PTY. Mechanism: none yet (2026-12-10).
+- **Don't redirect `bw unlock --raw > file`.** Swallows the password prompt. Use `bw unlock` with `tee` to capture output while keeping the PTY. Mechanism (Flow 8e17a741, 2026-12-19): `bw-wrapper.sh` refuses (exit 2, the rule and the tee form) an `unlock` whose fd 1 is a regular file, at run time; `vault-gate-match.py --refuse` is the parse-time answer (fixtures `refuse|`/`allow|` in `tests/match-fixtures.txt`, wrapper cases in `tests/run.sh`). Gaps: a call by the CLI's absolute path (`~/.npm-global/bin/bw unlock > f`) bypasses the wrapper, and `--refuse` is not wired into the PreToolUse hook line yet (a claude-config change, pending).
 - **Idempotency matters.** `install.sh` and `uninstall.sh` must be safe to re-run.
 - **Hooks can't mutate the next process's env.** PreToolUse hooks gate (exit 0 / 2) but cannot inject `BW_SESSION` into the subsequent `bw` call. That's why `bw-wrapper.sh` exists: a `~/.local/bin/bw` PATH shim that reads the cached token and exports `BW_SESSION` before exec'ing the real bw. Don't try to "fix" this by writing exports into `.bashrc` — Claude Code's Bash tool runs non-interactive non-login shells and won't source it.
 - **Don't clobber a non-symlink `~/.local/bin/bw`.** If a user has their own `bw` shim there, leave it; print a warning. The check is `[ -L "$target" ] && [ "$(readlink "$target")" = "$src" ]`.
@@ -27,6 +27,14 @@ bw status  # locked response
 bw get password 'some-item'  # Ghostty opens, unlock, token cached
 tail "$XDG_RUNTIME_DIR/vault-gate.log"  # verify hook fired
 ```
+
+Automated: `tests/run.sh` (stubs only, no vault, no desktop). Unlock with stdout to a file (Flow 8e17a741): the
+`refuse|`/`allow|` fixtures in `tests/match-fixtures.txt` (every `trip|`/`pass|` line and sample must also ALLOW), the
+wrapper cases in `tests/run.sh` (a stub CLI: `>`, `>>`, `&>` refused; `| tee`, `2>`, `> /dev/null` and other
+subcommands run), and `tests/perturb-unlock-redirect.sh`, which mutates the check on a copy, one mutant at a time.
+**Gap:** a call by the CLI's absolute path (`~/.npm-global/bin/bw unlock --raw > f`) never passes through
+`bw-wrapper.sh`. The matcher's `--refuse` detects it, but nothing refuses it until the hook line calls `--refuse`
+(a claude-config change).
 
 ## Known shapes (bw from a timer or a ProxyCommand)
 

@@ -345,29 +345,9 @@ out=$(PATH="$T/bin:$PATH" HOME="$T" bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
 mkdir -p "$T/.npm-global/bin"; printf '#!/bin/sh\necho real-cli-ran\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/.npm-global/bin/bw"
 out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = real-cli-ran ] && ok "wrapper with a CLI present: execs it" || bad "wrapper with CLI: rc=$rc out=$out"
-# An unlock whose stdout is a regular file swallows the password prompt (Flow 8e17a741): the wrapper refuses it
-# (exit 2, the rule and the tee form on stderr) and never runs the CLI. Pipes, /dev/null and stderr-only pass.
-W() { PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x VAULT_CALL_LEDGER=0 bash "$R/bw-wrapper.sh" "$@"; }
-for how in '>' '>>' '&>'; do
-  rm -f "$T/unl.out"
-  case "$how" in '>') W unlock --raw > "$T/unl.out" 2>"$T/unl.err" ;; '>>') W unlock --raw >> "$T/unl.out" 2>"$T/unl.err" ;;
-                 '&>') W unlock --raw &> "$T/unl.out"; cp "$T/unl.out" "$T/unl.err" ;; esac; rc=$?
-  [ $rc -eq 2 ] && ! grep -q real-cli-ran "$T/unl.out" && grep -q "stdout is a file" "$T/unl.err" && grep -q "tee" "$T/unl.err" \
-    && ok "wrapper: unlock with stdout $how a file is refused (exit 2, rule + tee form), the CLI never ran" \
-    || bad "wrapper unlock $how file: rc=$rc out=$(cat "$T/unl.out") err=$(cat "$T/unl.err")"
-done
-W --nointeraction unlock > "$T/unl.out" 2>"$T/unl.err"; rc=$?
-[ $rc -eq 2 ] && ! grep -q real-cli-ran "$T/unl.out" && ok "wrapper: a global option before unlock is still unlock (refused to a file)" || bad "wrapper global opt: rc=$rc"
-out=$(W unlock --raw 2>/dev/null | tee "$T/unl.tee"); rc=$?
-[ $rc -eq 0 ] && [ "$out" = real-cli-ran ] && [ "$(cat "$T/unl.tee")" = real-cli-ran ] && ok "wrapper: unlock through | tee runs the CLI" || bad "wrapper tee: rc=$rc out=$out"
-out=$(W unlock --raw 2>"$T/unl.err2"); rc=$?
-[ $rc -eq 0 ] && [ "$out" = real-cli-ran ] && ok "wrapper: unlock with only stderr to a file runs the CLI" || bad "wrapper 2>: rc=$rc out=$out"
-W unlock --raw > /dev/null 2>"$T/unl.err"; rc=$?
-[ $rc -eq 0 ] && [ ! -s "$T/unl.err" ] && ok "wrapper: unlock > /dev/null runs the CLI" || bad "wrapper devnull: rc=$rc err=$(cat "$T/unl.err")"
-W status > "$T/st.out" 2>/dev/null; rc=$?
-[ $rc -eq 0 ] && [ "$(cat "$T/st.out")" = real-cli-ran ] && ok "wrapper: another subcommand with stdout to a file runs the CLI" || bad "wrapper status > file: rc=$rc"
-W get password "unlock" > "$T/st.out" 2>/dev/null; rc=$?
-[ $rc -eq 0 ] && [ "$(cat "$T/st.out")" = real-cli-ran ] && ok "wrapper: the word unlock as an argument, not the subcommand, runs the CLI" || bad "wrapper unlock-as-arg: rc=$rc"
+# bw-wrapper.sh refuses an unlock whose stdout is a regular file (Flow 8e17a741): its own file, a stub CLI
+bash "$R/tests/unlock-redirect.sh" > "$T/unlock-redirect.out" 2>&1 && ok "unlock-redirect: $(grep -c '^ok:' "$T/unlock-redirect.out") cases ALL PASS (tests/unlock-redirect.sh)" \
+  || { bad "unlock-redirect: $(grep -c '^FAIL' "$T/unlock-redirect.out") failing (tests/unlock-redirect.sh)"; grep '^FAIL' "$T/unlock-redirect.out" | head -5; }
 printf 'LANE_HOST=1\n' > "$T/.config/vault-gate/config"
 out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
 [ $rc -eq 2 ] && [[ "$out" != *real-cli-ran* ]] && ok "wrapper on a LANE_HOST=1 host: exit 2 even with a CLI" || bad "wrapper lane: rc=$rc out=$out"

@@ -157,10 +157,13 @@ BW_VARS: set = set()   # variables assigned a path whose basename is bw, within 
 VARREF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
 
 
-def head_is_bw(words: list, lits: list) -> bool:
+def head_scan(words: list, lits: list):
+    """Where a simple command puts the CLI: ("bw", i, words) when words[i] runs it; ("inner", text, words) when the
+    command runs a string that is judged on its own (a shell's -c, eval, env -S); None when it does not run it.
+    words come back unquoted."""
     words = [unquote(w, lits) for w in words]
     if words and words[0] in NEVER_A_COMMAND:
-        return False
+        return None
     i = 0
     while i < len(words):
         w = words[i]
@@ -173,7 +176,7 @@ def head_is_bw(words: list, lits: list) -> bool:
             i += 1; continue
         m = VARREF.fullmatch(w)
         if m and m.group(1) in BW_VARS:
-            return True
+            return ("bw", i, words)
         if REDIR.match(w):
             i += 2; continue
         base = os.path.basename(w)
@@ -185,11 +188,11 @@ def head_is_bw(words: list, lits: list) -> bool:
                 if o == "--":
                     i += 1; break
                 if base == "command" and (o in ("-v", "-V") or (o.startswith("-") and not o.startswith("--") and ("v" in o or "V" in o))):
-                    return False                                  # a lookup, not a run
+                    return None                                   # a lookup, not a run
                 if base == "env" and o.startswith("--split-string="):
-                    return trips(o.split("=", 1)[1])
+                    return ("inner", o.split("=", 1)[1], words)
                 if base == "env" and (o == "-S" or o == "--split-string") and i + 1 < len(words):
-                    return trips(words[i + 1])                    # env -S 'bw status' runs the string
+                    return ("inner", words[i + 1], words)         # env -S 'bw status' runs the string
                 if o.startswith("--"):
                     i += 1 + (1 if o in long_ops else 0); continue
                 if o.startswith("-") and len(o) > 1:
@@ -204,13 +207,101 @@ def head_is_bw(words: list, lits: list) -> bool:
             j = i + 1
             while j < len(words) and words[j].startswith("-"):
                 if words[j] != "--" and "c" in words[j][1:]:
-                    return j + 1 < len(words) and trips(words[j + 1])
+                    return ("inner", words[j + 1], words) if j + 1 < len(words) else None
                 j += 1
-            return False
+            return None
         if base == "eval":
-            return trips(" ".join(words[i + 1:]))
-        return is_bw(w)
+            return ("inner", " ".join(words[i + 1:]), words)
+        return ("bw", i, words) if is_bw(w) else None
+    return None
+
+
+def head_is_bw(words: list, lits: list) -> bool:
+    h = head_scan(words, lits)
+    return h is not None and (h[0] == "bw" or trips(h[1]))
+
+
+# --- refuse mode: an unlock whose STDOUT goes to a file (Flow 8e17a741) ---
+# `bw unlock --raw > file` swallows the password prompt. refuses() walks the same scan and stages as trips(), and a
+# stage refuses when it runs the CLI with the subcommand `unlock` while its stdout is a file: a redirect of its own,
+# or (OUT_FILE) one of the command that runs it (a -c string, eval, env -S; a $( ) on a line that sends stdout to a
+# file). Enforcement at run time is bw-wrapper.sh; this is the parse-time answer (`--refuse`), for the hook.
+MODE = ["trip"]          # "refuse" while refuses() runs
+OUT_FILE = [False]       # the enclosing command already sends stdout to a file
+DUP = "\x10"             # >& (a descriptor copy) after norm_redirs, so the lexer does not split on its &
+STDOUT_OP = re.compile(r"^(1?)(>>|>)(.*)$", re.S)
+NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1", "/dev/fd/2"}
+UNLOCK_LOOSE = re.compile(r"\bunlock\b[\s\S]*>")      # the fail-closed fallback: unlock, then a > anywhere after it
+
+
+def norm_redirs(code: str) -> str:
+    """Refuse mode only. The lexer splits on & and |, so &>, &>>, >| and >& would cut a stage apart, and a > glued to
+    a word (--raw>f) would hide in it. Only unquoted text reaches here with & and | (scan() hides them in double
+    quotes). &> and &>> send stdout too, so they become > and >>; >| is >; >& is kept as > + DUP."""
+    code = code.replace("&>>", " >>").replace("&>", " >").replace(">|", ">").replace(">&", ">" + DUP)
+    return re.sub(r"(?<=[^\s\d<>&\x10])>", " >", code)
+
+
+def stdout_to_file(raw: list, lits: list) -> bool:
+    """Does this stage send its stdout (fd 1) to a file? raw are the lexer's words (single-quoted text still a
+    placeholder, so a quoted '>f' is never an operator)."""
+    i = 0
+    while i < len(raw):
+        m = STDOUT_OP.match(raw[i])
+        if m:
+            target = m.group(3)
+            if not target:
+                target = raw[i + 1] if i + 1 < len(raw) else ""   # no operand at all: fail closed (a file)
+                i += 1
+            if target.startswith(DUP):
+                t = target[1:]
+                if t and not re.fullmatch(r"[0-9]+-?|-", t) and unquote(t, lits) not in NOT_A_FILE:
+                    return True                                   # >&word: stdout and stderr to the file word
+            elif unquote(target, lits) not in NOT_A_FILE:
+                return True
+        i += 1
     return False
+
+
+def subcommand(words: list, i: int) -> str:
+    """The CLI's first positional word after words[i] (global options, --session's value and redirects skipped)."""
+    j = i + 1
+    while j < len(words):
+        w = words[j]
+        if w == "--session":
+            j += 2; continue
+        if REDIR.match(w):
+            j += 2; continue
+        if REDIR_WORD.match(w) or w.startswith("-"):
+            j += 1; continue
+        return w
+    return ""
+
+
+def stage_refuses(raw: list, lits: list) -> bool:
+    h = head_scan(raw, lits)
+    if h is None:
+        return False
+    out = OUT_FILE[0] or stdout_to_file(raw, lits)
+    if h[0] == "bw":
+        return out and subcommand(h[2], h[1]) == "unlock"
+    saved = OUT_FILE[0]; OUT_FILE[0] = out                # the string runs with this command's stdout
+    try:
+        return refuses(h[1])
+    finally:
+        OUT_FILE[0] = saved
+
+
+def line_out_to_file(code: str, lits: list) -> bool:
+    return any(stdout_to_file(words, lits) for words in split_commands(norm_redirs(code)))
+
+
+def stage_hit(words: list, lits: list) -> bool:
+    return stage_refuses(words, lits) if MODE[0] == "refuse" else head_is_bw(words, lits)
+
+
+def stages(logical: str):
+    return split_commands(norm_redirs(logical) if MODE[0] == "refuse" else logical)
 
 
 def split_commands(code: str):
@@ -262,8 +353,8 @@ def _trips(text: str) -> bool:
             line = rest
             if not line.strip() and state == "n":
                 logical, buf = "\n".join(buf), []
-                for words in split_commands(logical):
-                    if head_is_bw(words, lits):
+                for words in stages(logical):
+                    if stage_hit(words, lits):
                         return True
                 tags.extend(pending); pending = []
                 continue
@@ -272,6 +363,13 @@ def _trips(text: str) -> bool:
         if state.startswith("p"):
             pbody = [subs.pop()]                           # the partial body; judged once the parens close
             ptags = [(a or b or c2, bool(d)) for d, a, b, c2 in re.findall(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|(\w+))", pbody[0])]
+        if subs and MODE[0] == "refuse":                  # a $( ) on a line that sends stdout to a file
+            saved = OUT_FILE[0]; OUT_FILE[0] = saved or line_out_to_file(code, lits)
+            try:
+                if any(_trips(body) for body in subs):
+                    return True
+            finally:
+                OUT_FILE[0] = saved
         for body in subs:
             if _trips(body):
                 return True
@@ -282,8 +380,8 @@ def _trips(text: str) -> bool:
         if state == "d":
             continue                                      # the quoted word goes on next line
         logical, buf = "\n".join(buf), []
-        for words in split_commands(logical):
-            if head_is_bw(words, lits):
+        for words in stages(logical):
+            if stage_hit(words, lits):
                 return True
         tags.extend(pending); pending = []
     if state != "n":
@@ -299,11 +397,25 @@ def trips(text: str) -> bool:
         return bool(LOOSE.search(text))
 
 
+def refuses(text: str) -> bool:
+    """Refuse mode: True when the command runs an unlock whose stdout is a file. A parser failure fails closed:
+    the word unlock with a > anywhere after it refuses."""
+    saved = MODE[0]; MODE[0] = "refuse"
+    BW_VARS.clear()
+    try:
+        return _trips(text)
+    except Exception:
+        return bool(UNLOCK_LOOSE.search(text))
+    finally:
+        MODE[0] = saved
+
+
 def run_fixtures(path: str) -> int:
     bad = 0
     import glob
     for f in sorted(glob.glob(os.path.join(os.path.dirname(path), "samples", "*.pass")) + glob.glob(os.path.join(os.path.dirname(path), "samples", "*.trip"))):
-        want = f.rsplit(".", 1)[1]; got = trips(open(f, encoding="utf-8").read()); ok = got == (want == "trip")
+        want = f.rsplit(".", 1)[1]; text = open(f, encoding="utf-8").read(); got = trips(text)
+        ok = got == (want == "trip") and not refuses(text)
         print(f"{'ok  ' if ok else 'FAIL'} {want:4} sample {os.path.basename(f)}"); bad += 0 if ok else 1
     for raw in open(path, encoding="utf-8"):
         raw = raw.rstrip("\n")
@@ -311,8 +423,10 @@ def run_fixtures(path: str) -> int:
             continue
         want, cmd = raw.split("|", 1)
         cmd = cmd.replace("<NL>", "\n")
-        got = trips(cmd)
-        ok = got == (want == "trip")
+        if want in ("refuse", "allow"):
+            ok = refuses(cmd) == (want == "refuse")
+        else:
+            ok = trips(cmd) == (want == "trip") and not refuses(cmd)   # nothing that only trips may refuse
         print(f"{'ok  ' if ok else 'FAIL'} {want:4} {cmd[:70]!r}")
         bad += 0 if ok else 1
     print(f"{bad} failure(s)")
@@ -322,6 +436,13 @@ def run_fixtures(path: str) -> int:
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--test":
         sys.exit(run_fixtures(sys.argv[2]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "--refuse":   # REFUSE (exit 0) or ALLOW (exit 1), written the same way
+        hit = refuses(sys.argv[2] if len(sys.argv) > 2 else sys.stdin.read())
+        try:
+            os.write(1, b"REFUSE\n" if hit else b"ALLOW\n")
+        except OSError:
+            pass
+        sys.exit(0 if hit else 1)
     cmd = sys.argv[1] if len(sys.argv) > 1 else sys.stdin.read()
     hit = trips(cmd)
     # The verdict word is the LAST thing printed, after the decision, so a caller can require it with the exit code.

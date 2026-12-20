@@ -24,6 +24,24 @@ if [ "$LANE_HOST" = 1 ] || [ ! -x "$REAL_BW" ]; then
     exit 2
 fi
 
+# An unlock whose stdout is a regular file swallows the password prompt (Flow 8e17a741; CLAUDE.md "Don't redirect
+# unlock --raw > file"): refused before the CLI runs. Checked at run time on THIS shell's fd 1 (/proc/$$/fd/1, which
+# exec hands to the CLI unchanged), so every spelling of the redirect counts (>, >>, &>, >|, a $VAR path, a $( ) > f);
+# a pipe (| tee), a terminal and /dev/null (a character device) are not regular files and pass, and so does 2> f.
+# The subcommand is the first positional word: options and --session's value are skipped, as the ledger below does.
+# Gap: a call by the CLI's absolute path (~/.npm-global/bin/bw) never comes through this wrapper; the matcher's
+# --refuse answer is the parse-time half, not wired into the hook yet.
+__sub=; __skip=0
+for __w in "$@"; do
+    if [ "$__skip" = 1 ]; then __skip=0; continue; fi
+    case "$__w" in --session) __skip=1; continue ;; -*) continue ;; esac
+    __sub=$__w; break
+done
+if [ "$__sub" = unlock ] && [ -f "/proc/$$/fd/1" ]; then
+    echo "BLOCKED: vault-gate: unlock with its stdout sent to a file is refused: stdout is a file, so the password prompt is swallowed (vault-gate CLAUDE.md, Flow 8e17a741). Keep the terminal and copy the output with tee (unlock --raw | tee <file>), or let the gate's own unlock window do it." >&2
+    exit 2
+fi
+
 if [ -z "${BW_SESSION:-}" ]; then
     CONFIG_FILE="$HOME/.config/vault-gate/config"
     STORAGE="keyring"
