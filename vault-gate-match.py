@@ -230,7 +230,12 @@ MODE = ["trip"]          # "refuse" while refuses() runs
 OUT_FILE = [False]       # the enclosing command already sends stdout to a file
 EXEC_FDS: dict = {}      # descriptors an earlier `exec >f` / `exec 5>f` in the same command text set (fd -> state)
 DUP = "\x10"             # >& (a descriptor copy) after norm_redirs, so the lexer does not split on its &
-FD_OP = re.compile(r"^([0-9]*)(>>|>)(.*)$", re.S)
+FD_OP = re.compile(r"^([0-9]*)(>>|<>|>)(.*)$", re.S)   # <> opens read-write: an output too (fd 0 when unnumbered)
+HAS_UNLOCK = [False]     # some stage runs the CLI with the subcommand unlock (any stdout)
+SCOPED = [False]         # the text uses syntax whose redirect scope this matcher does not model
+ANY_OUT = [False]        # some redirect in the text may put stdout (or a descriptor copied to it) on a file
+SCOPE_WORDS = {"(", ")", "{", "}", "exec", "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
+               "for", "case", "esac", "select", "function", "coproc"}
 NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1", "/dev/fd/2"}
 UNLOCK_WORD = re.compile(r"\bunlock\b")
 
@@ -268,18 +273,22 @@ def fd_table(raw: list, lits: list) -> tuple:
             if REDIR_WORD.match(w) or w.startswith("<"):
                 i += 1; continue
             other += 1; i += 1; continue
-        fd = int(m.group(1)) if m.group(1) else 1
+        fd = int(m.group(1)) if m.group(1) else (0 if m.group(2) == "<>" else 1)
         target = m.group(3)
         if not target:
             target = raw[i + 1] if i + 1 < len(raw) else ""       # no operand at all: fail closed (a file)
             i += 1
         if target.startswith(DUP):
-            t = target[1:].rstrip("-") if target[1:] != "-" else "-"
+            t = target[1:]
+            move = t != "-" and t.endswith("-")
+            t = t[:-1] if move else t
             if t == "-":
                 fds[fd] = "safe"                                  # N>&- closes it: nothing is written through it
             elif re.fullmatch(r"[0-9]+", t):
                 src = int(t)
                 fds[fd] = fds.get(src, inherited(src))            # N>&M copies M's state as it is NOW
+                if move:
+                    fds[src] = "safe"                             # N>&M- moves it: M is closed after
             else:                                                 # >&word: stdout and stderr to the word
                 v = "safe" if unquote(t, lits) in NOT_A_FILE else "file"
                 fds[fd] = v
@@ -317,9 +326,9 @@ def group_out(logical: str, lits: list) -> bool:
     toks, groups = list(lex), []
     i = 0
     while i < len(toks):
-        if toks[i] in (")", "}"):
+        if toks[i] == "}" or (toks[i] and set(toks[i]) <= SEP_CHARS and toks[i].endswith(")")):
             j, words = i + 1, []
-            while j < len(toks) and toks[j] not in (";", "&&", "||", "|", "&", "(", ")", ";;", "|&"):
+            while j < len(toks) and not (toks[j] and set(toks[j]) <= SEP_CHARS):
                 words.append(toks[j]); j += 1
             if words:
                 fds, other = fd_table(words, lits)
@@ -352,7 +361,10 @@ def stage_refuses(raw: list, lits: list) -> bool:
         return False
     out = OUT_FILE[0] or stdout_to_file(raw, lits)
     if h[0] == "bw":
-        return out and subcommand(h[2], h[1]) == "unlock"
+        if subcommand(h[2], h[1]) != "unlock":
+            return False
+        HAS_UNLOCK[0] = True
+        return out
     saved = OUT_FILE[0]; OUT_FILE[0] = out                # the string runs with this command's stdout
     try:
         return refuses(h[1])
@@ -369,10 +381,29 @@ def line_out_to_file(code: str, lits: list) -> bool:
     return any(stdout_to_file(words, lits) for words in (holders or stages_)) or group_out(norm_redirs(code), lits)
 
 
+def note_scope(logical: str, lits: list) -> None:
+    """The conservative half of refuse mode. bash scopes redirects by subshells, groups across lines, compound
+    commands, functions and exec, which a stage-at-a-time reading cannot follow. So a text that uses any of that syntax
+    is judged as a whole: it refuses when it runs unlock anywhere and any redirect anywhere may put stdout (fd 1, or a
+    descriptor other than 0 and 2 that could be copied to it) on a file. Over-refusing here is the intended trade:
+    the caller rewrites with a pipe to tee."""
+    code = norm_redirs(logical)
+    lex = shlex.shlex(code, posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    toks = list(lex)
+    if any(t in SCOPE_WORDS for t in toks) or re.search(r"\w\s*\(\s*\)", code):
+        SCOPED[0] = True
+    for words in split_commands(code):
+        fds, _ = fd_table(words, lits)
+        if any(v in ("file", "unknown") for k, v in fds.items() if k not in (0, 2)):
+            ANY_OUT[0] = True
+
+
 def judge_logical(logical: str, lits: list) -> bool:
     """Judge each stage of one logical line; in refuse mode a group's own stdout redirect covers the whole line."""
     if MODE[0] != "refuse":
         return any(stage_hit(words, lits) for words in stages(logical))
+    note_scope(logical, lits)
     saved = OUT_FILE[0]; OUT_FILE[0] = saved or group_out(norm_redirs(logical), lits)
     try:
         return any(stage_hit(words, lits) for words in stages(logical))
@@ -388,12 +419,15 @@ def stages(logical: str):
     return split_commands(norm_redirs(logical) if MODE[0] == "refuse" else logical)
 
 
+SEP_CHARS = set(";&|()")
+
+
 def split_commands(code: str):
     lex = shlex.shlex(code, posix=True, punctuation_chars=";&|()")
     lex.whitespace_split = True
     cur = []
     for tok in lex:
-        if tok in (";", "&&", "||", "|", "&", "(", ")", ";;", "|&"):
+        if tok and set(tok) <= SEP_CHARS:                 # shlex keeps a punctuation run whole: `);`, `()`, `)|`
             if cur:
                 yield cur
             cur = []
@@ -483,13 +517,16 @@ def refuses(text: str) -> bool:
     """Refuse mode: True when the command runs an unlock whose stdout is a file. A parser failure fails closed:
     the word unlock and a > anywhere in the text refuse."""
     saved = MODE[0]; MODE[0] = "refuse"
+    top = saved != "refuse"
     fds = dict(EXEC_FDS)                                   # an inner string (bash -c, eval) inherits the descriptors;
-    if saved != "refuse":                                  # its own exec does not reach the outer command
+    if top:                                                # its own exec does not reach the outer command
         fds = {}
         EXEC_FDS.clear()
+        HAS_UNLOCK[0] = SCOPED[0] = ANY_OUT[0] = False
     BW_VARS.clear()
     try:
-        return _trips(text)
+        hit = _trips(text)
+        return hit or (top and HAS_UNLOCK[0] and SCOPED[0] and ANY_OUT[0])
     except Exception:
         return unlock_loose(text)
     finally:

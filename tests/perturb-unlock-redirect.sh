@@ -55,6 +55,10 @@ mut "--session's value read as the verb"  $M '        if w == "--session":
 mut "a redirect before the verb not skipped" $M '        if REDIR.match(w):
             j += 2; continue
         if REDIR_WORD' '        if REDIR_WORD'
+mut "the scoped whole-text rule off"      $M '        return hit or (top and HAS_UNLOCK[0] and SCOPED[0] and ANY_OUT[0])' '        return hit'
+mut "<> not an output"                    $M 'FD_OP = re.compile(r"^([0-9]*)(>>|<>|>)(.*)$", re.S)' 'FD_OP = re.compile(r"^([0-9]*)(>>|>)(.*)$", re.S)'
+mut "a fd move does not close its source" $M '                    fds[src] = "safe"                             # N>&M- moves it' '                    pass                                          # N>&M- moves it'
+mut "a ); run not a separator"            $M '        if tok and set(tok) <= SEP_CHARS:' '        if tok in (";", "&&", "||", "|", "&", "(", ")", ";;", "|&"):'
 # the wrapper's run-time refusal
 mut "wrapper: every unlock refused (fd 1 not checked)" $B '[ "$__sub" = unlock ] && [ -f "/proc/$$/fd/1" ]' '[ "$__sub" = unlock ]'
 mut "wrapper: any subcommand refused"     $B '[ "$__sub" = unlock ] && [ -f "/proc/$$/fd/1" ]' '[ -f "/proc/$$/fd/1" ]'
