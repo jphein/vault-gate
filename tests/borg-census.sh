@@ -49,15 +49,21 @@ esac
 EOF
 cat > "$T/bin/python3" <<EOF
 #!/usr/bin/env bash
-if [ -n "\${BORG_PASSPHRASE:-}\${BORG_REPO:-}" ]; then echo py-env-bad; else echo py-env-ok; fi >> "\$STUB_DIR/pyenv"
+if [ -n "\${BORG_PASSPHRASE:-}\${BORG_REPO:-}" ] || { [ -n "\${STUB_PASS:-}" ] && env | grep -v ^STUB_PASS= | grep -q -F -- "\$STUB_PASS"; }; then echo py-env-bad; else echo py-env-ok; fi >> "\$STUB_DIR/pyenv"
 [ -n "\${STUB_PY_FAIL:-}" ] && { cat >/dev/null; exit 1; }
+case "\$*" in *"\${STUB_PY_FAIL_MATCH:-@@none@@}"*) cat >/dev/null; exit 1 ;; esac
 exec "$REAL_PY" "\$@"
 EOF
+for w in ionice renice nice; do
+  real=$(command -v "$w") || continue
+  printf '#!/usr/bin/env bash\nif [ -n "${STUB_PASS:-}" ] && env | grep -v ^STUB_PASS= | grep -q -F -- "$STUB_PASS"; then echo %s-env-bad >> "$STUB_DIR/childenv"; fi\nexec %s "$@"\n' "$w" "$real" > "$T/bin/$w"
+  chmod +x "$T/bin/$w"
+done
 chmod +x "$T/bin/borg" "$T/bin/python3"
 
 run() { # label, want-rc, args...: runs the script with the stubs; stdout in $T/out, stderr in $T/err
   local l=$1 wr=$2; shift 2; local rc
-  rm -f "$T/argv" "$T/env" "$T/pyenv"
+  rm -f "$T/argv" "$T/env" "$T/pyenv" "$T/childenv"
   PATH="$T/bin:$PATH" STUB_DIR=$T STUB_PASS=${STUB_PASS-$PASS} BORG_ENV_SCRIPT=$T/backup.sh ${SHELL_CMD:-bash} "$R/borg-census.sh" "$@" >"$T/out" 2>"$T/err"; rc=$?
   [ "$rc" = "$wr" ] && ok "$l (rc $rc)" || bad "$l (rc=$rc want $wr)"
 }
@@ -75,9 +81,15 @@ env_each_call() { # every borg call got the two values, none got a terminal on s
   local calls oks; calls=$(wc -l < "$T/argv" 2>/dev/null || echo 0); oks=$(grep -c -x env-ok "$T/env" 2>/dev/null || echo 0)
   [ "$calls" -gt 0 ] && [ "$oks" = "$calls" ] && ok "$1: each of $calls borg calls had the values in its environment" \
     || bad "$1: $oks of $calls borg calls had the values"
-  grep -q -x -e env-bad -e stdin-tty "$T/env" && bad "$1: a borg call lacked the values or had a terminal" || ok "$1: no borg call without the values"
-  [ -s "$T/pyenv" ] && ! grep -q -x py-env-bad "$T/pyenv" && ok "$1: no parser had the repository or passphrase in its environment" \
-    || bad "$1: a parser had them (or no parser ran)"
+  grep -q -x -e env-bad -e stdin-tty "$T/env"; case $? in
+    1) ok "$1: no borg call without the values" ;; 0) bad "$1: a borg call lacked the values or had a terminal" ;;
+    *) bad "$1: grep could not read the borg env record" ;; esac
+  if [ -s "$T/pyenv" ]; then grep -q -x py-env-bad "$T/pyenv"; case $? in
+    1) ok "$1: no parser had the passphrase anywhere in its environment" ;; 0) bad "$1: a parser had it" ;;
+    *) bad "$1: grep could not read the parser env record" ;; esac
+  else bad "$1: no parser ran"; fi
+  if [ -e "$T/childenv" ]; then bad "$1: a wrapper had the passphrase: $(tr '\n' ' ' < "$T/childenv")"
+  else ok "$1: ionice, renice and nice never had the passphrase"; fi
 }
 
 # refused before borg runs
@@ -117,7 +129,10 @@ STUB_WARN=1 run "an archive listing that ends with a warning (rc 1)" 1 count; no
 STUB_GARBAGE=1 run "a listing that is not JSON lines" 65 count; no_output "an unparsable listing"
 STUB_BADSIZE='"9"' run "a listing whose size is a string" 65 count; no_output "a string size"
 STUB_BADSIZE=-9 run "a listing whose size is negative" 65 count; no_output "a negative size"
-STUB_PY_FAIL=1 run "the count parser failing" 65 count; no_output "a failed count parser"
+STUB_PY_FAIL_MATCH='re.compile(os.environ["COPY_RE"]' run "the count parser failing after a good archive list" 65 count
+no_output "a failed count parser"; [ -s "$T/argv" ] && grep -q -F -- "list --json-lines" "$T/argv" \
+  && ok "the count parser failed after the archives were listed" || bad "the count parser case never reached a listing"
+STUB_PY_FAIL=1 run "the archive-list parser failing" 65 count; no_output "a failed archive-list parser"
 STUB_PY_FAIL=1 run "the names parser failing" 65 names; no_output "a failed names parser"
 
 # borg's stderr never reaches ours
@@ -150,6 +165,31 @@ run "no passphrase line" 3 names; never_ran "no passphrase line"
 printf 'export BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE=%s\nexport BORG_PASSPHRASE=%s\n' "$PASS" "$PASS" > "$T/backup.sh"
 run "the passphrase set twice" 3 names; never_ran "twice"
 backup
+
+# allexport cannot hand the passphrase to children
+SHELL_CMD="bash -a" run "run under bash -a" 0 count; env_each_call "bash -a"
+SHELL_CMD="env SHELLOPTS=allexport bash" run "run with allexport in SHELLOPTS" 0 names; env_each_call "SHELLOPTS=allexport"
+
+# forms bash would expand differently, and an export in a context the parser cannot see: all refused
+for form in "~" "{a,b}" "a*" "pw?x" "x!y"; do
+  backup "$form"; run "refused bare form: $form" 3 names; never_ran "form $form"
+done
+printf 'export BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE=%s\nborg create ::x /\nunset BORG_PASSPHRASE\n' "$PASS" > "$T/backup.sh"
+run "an unset after the export" 3 names; never_ran "unset"
+printf 'export BORG_REPO=/srv/fake-repo\ncat <<EOF\nexport BORG_PASSPHRASE=%s\nEOF\n' "$PASS" > "$T/backup.sh"
+run "an export inside a here-document" 3 names; never_ran "here-document"
+printf 'export BORG_REPO=/srv/fake-repo\nif false; then\nexport BORG_PASSPHRASE=%s\nfi\n' "$PASS" > "$T/backup.sh"
+run "an export inside a conditional" 3 names; never_ran "conditional"
+printf 'export BORG_REPO=/srv/fake-repo\nlogger start\nexport BORG_PASSPHRASE=%s\n' "$PASS" > "$T/backup.sh"
+run "an export after a command" 3 names; never_ran "after a command"
+printf '#!/bin/bash\n# header\nset -eu\nLOG=/var/log/x\nexport BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE="%s"\nborg create ::x /\n' "$PASS" > "$T/backup.sh"
+run "a leading block with set and other assignments" 0 names; env_each_call "leading block"
+backup
+
+# a priority that cannot be lowered stops the script before borg runs
+mkdir -p "$T/failbin"; printf '#!/bin/sh\nexit 1\n' > "$T/failbin/ionice"; chmod +x "$T/failbin/ionice"
+rm -f "$T/argv"; PATH="$T/failbin:$T/bin:$PATH" STUB_DIR=$T STUB_PASS=$PASS BORG_ENV_SCRIPT=$T/backup.sh bash "$R/borg-census.sh" names >"$T/out" 2>"$T/err"; rc=$?
+[ "$rc" = 3 ] && ok "ionice failing: exit 3" || bad "ionice failing: rc=$rc"; never_ran "ionice failing"
 
 # the backup script itself
 BORG_ENV_SCRIPT=$T/missing PATH="$T/bin:$PATH" bash "$R/borg-census.sh" names >/dev/null 2>&1; rc=$?

@@ -29,9 +29,9 @@
 # Exit: 0 ok · 22 usage · 3 the backup script is missing, unreadable, names no repository, has no passphrase line
 # (an empty value is allowed: a repository with no passphrase), or uses an unsupported form · 65 a listing borg returned could not be parsed · borg's own status otherwise (1 = a warning,
 # also a failure here).
-set +xv
+set +xv +a  # no trace, and no allexport (bash -a, or SHELLOPTS): nothing read below is exported
 set -uo pipefail
-ulimit -c 0 2>/dev/null
+ulimit -c 0 2>/dev/null || { echo "borg-census: cannot turn core dumps off" >&2; exit 3; }
 unset BORG_REPO BORG_PASSPHRASE BORG_PASSCOMMAND BORG_PASSPHRASE_FD
 
 COPY_RE='^mnt/raid/(backups/.*mempalace[^/]*[.]sql([.]gz)?|docker/mempalace-db/.*)$'
@@ -43,19 +43,33 @@ case "$1" in names|count) mode=$1 ;; *) usage ;; esac
 
 refuse() { echo "borg-census: $1" >&2; exit 3; }
 [ -r "$BORG_ENV_SCRIPT" ] || refuse "cannot read the backup script"
+# Idle priority for this script itself, which every child inherits: borg is then the first program started with
+# the two values in its environment (ionice and nice no longer run in front of it holding them).
+if ! { ionice -c3 -p $$ >/dev/null 2>&1 && renice -n 15 -p $$ >/dev/null 2>&1; }; then
+  refuse "cannot lower this script's priority"
+fi
 
 bc_repo='' bc_pass='' seen_repo=0 seen_pass=0
 export -n bc_repo bc_pass
 literal() { # the value of one accepted form, on stdout; status 1 for any other form
-  local v=$1 bare='^[^][:space:]"'"'"'$`\\#;&|<>()]+$' sq="^'[^']*'\$" dq='^"[^"$`\\]*"$'
+  local v=$1 bare='^[^][:space:]"'"'"'$`\\#;&|<>()~{}*?!]+$' sq="^'[^']*'\$" dq='^"[^"$`\\]*"$'
   if [[ $v =~ $sq ]]; then v=${v#\'}; printf '%s' "${v%\'}"
   elif [[ $v =~ $dq ]]; then v=${v#\"}; printf '%s' "${v%\"}"
   elif [[ $v =~ $bare ]]; then printf '%s' "$v"
   else return 1; fi
 }
 comment='^[[:space:]]*#'
+# The two exports are read only from the script's leading block: blank lines, comments, set options and plain
+# one-line assignments. Past its first other line, any line that sets, unsets or declares either name refuses the
+# script, so an export inside a conditional, a function, a here-document or before an unset is never taken.
+head_line='^$|^#|^set( [-+][[:alpha:]]+)+$|^(export )?[[:alpha:]_][[:alnum:]_]*=[^<]*$'
+names_it='^[^#]*(unset|export -n|declare|typeset|readonly|local)[^#]*BORG_(REPO|PASSPHRASE)'
+in_head=1
 while IFS= read -r line || [ -n "$line" ]; do
-  if [[ $line == "export BORG_REPO="* ]]; then
+  [[ $in_head -eq 1 && ! $line =~ $head_line ]] && in_head=0
+  if [[ $in_head -eq 0 && ! $line =~ $comment && ( $line =~ $names_it || $line == *BORG_REPO=* || $line == *BORG_PASSPHRASE=* ) ]]; then
+    refuse "the backup script sets or unsets the repository or passphrase outside its leading block"
+  elif [[ $line == "export BORG_REPO="* ]]; then
     [ "$seen_repo" -eq 0 ] || refuse "the backup script sets the repository more than once"
     bc_repo=$(literal "${line#export BORG_REPO=}") || refuse "unsupported form of the repository line"
     seen_repo=1
@@ -74,7 +88,7 @@ unset line
 [ "$seen_pass" -eq 1 ] || refuse "the backup script has no passphrase line"  # its value may be empty (no passphrase)
 
 # One borg call: the two values in its environment only, idle I/O, no stdin, its stderr dropped.
-borg_run() { BORG_REPO=$bc_repo BORG_PASSPHRASE=$bc_pass ionice -c3 nice -n 15 borg "$@" </dev/null 2>/dev/null; }
+borg_run() { BORG_REPO=$bc_repo BORG_PASSPHRASE=$bc_pass borg "$@" </dev/null 2>/dev/null; }
 
 # Run "borg ... | python3 PARSER" and print the parser's output only when both exited 0.
 # Status: borg's when it failed, 65 when the parser did; nothing printed then.
