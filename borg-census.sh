@@ -16,15 +16,27 @@
 # before borg runs, so this script can never be pointed inside an archive or made to extract anything.
 #
 # Run it on the backup host as root (sudo): the repository and its passphrase are read from the host's own backup
-# script (BORG_ENV_SCRIPT), from its `export BORG_REPO=` and `export BORG_PASSPHRASE=` lines only. The file is not
-# executed. Only these value forms are accepted: bare (no space, quote, $, backquote, backslash, #, ; & | < > ( )),
-# 'single quoted' (no ' inside) or "double quoted" (no " $ backquote or backslash inside); each variable at most
-# once. Any other form, or one of the two names in any other kind of line, is refused (exit 3) before borg runs.
+# script (BORG_ENV_SCRIPT), from the literal `export BORG_REPO=` and `export BORG_PASSPHRASE=` lines of its LEADING
+# BLOCK: the lines from the top up to the first line that is not a comment, a blank line, `set` with -e, -u or
+# -o pipefail, or an assignment whose whole value is one literal. The file is not executed. Only these value forms
+# are accepted: bare (no space, quote, $, backquote, backslash, #, ; & | < > ( ), tilde, brace or glob character),
+# 'single quoted' (no ' inside) or "double quoted" (no " $ backquote or backslash inside); each variable at most once.
+# Any other form, an export of either name past the leading block, or a later line naming BORG_ is refused (exit 3)
+# before borg runs.
+#
+# BOUND (stated, not modelled): the backup script is root-owned configuration under the operator's control, and
+# this script does not model what bash does with its body or with the leading block's other assignments. A script
+# whose shell would set different values (an assignment that stops it, a later change through quoting or
+# indirection) can make census use a stale or wrong value. Then borg fails, or lists the wrong repository: the
+# output is still names and counts only, and no value is printed. A declarative credential file read by both
+# scripts would remove this bound.
+#
 # The two values are handed to each borg call as that command's environment only: not exported to this shell, so
-# the parsers never see them; never in argv, never in output. Tracing is turned off before the file is read, core
-# dumps are off, and borg's stdin is closed (it cannot prompt). That keeps the passphrase out of argv, output and
-# this script's other children; it does not hide it from root or the same user reading /proc/<pid>/environ of the
-# running borg. Every borg call runs at idle I/O priority (ionice -c3, nice 15).
+# the parsers never see them; never in argv, never in output. Tracing and allexport are turned off before the file is
+# read, core dumps are off, and borg's stdin is closed (it cannot prompt). That keeps the passphrase out of argv,
+# output and this script's other children; it does not hide it from root or the same user reading
+# /proc/<pid>/environ of the running borg. The script lowers its own priority (ionice -c3, renice 15), and every
+# borg call inherits it.
 #
 # Exit: 0 ok · 22 usage · 3 the backup script is missing, unreadable, names no repository, has no passphrase line
 # (an empty value is allowed: a repository with no passphrase), or uses an unsupported form · 65 a listing borg returned could not be parsed · borg's own status otherwise (1 = a warning,
@@ -63,7 +75,8 @@ comment='^[[:space:]]*#' blank='^[[:space:]]*$'
 # `set` with -e, -u or -o pipefail, and assignments whose whole value is one literal in the strict form above (so no
 # command, no substitution, no `;`, no quote left open: nothing that could stop the script or hide a line in a
 # string). The block ends at the first other line. After it, a line that so much as names BORG_ refuses the
-# script (an export, an unset, a read, a quoted spelling): the backup script's body never needs to.
+# script (an export, an unset, a read, a quoted spelling): the backup script's body never needs to. This is a
+# textual check, not a model of bash: see BOUND in the header.
 set_ok='^set( -[eu]+| -o pipefail| -[eu]+o pipefail)+$'
 assign='^(export )?([[:alpha:]_][[:alnum:]_]*)=(.*)$'
 in_head=1

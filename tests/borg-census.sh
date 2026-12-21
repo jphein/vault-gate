@@ -202,6 +202,14 @@ printf '#!/bin/bash\n  # indented comment\n   \nset -euo pipefail\nLOG="/var/log
 run "an ordinary script: indented comment, blank, set -euo pipefail, a quoted literal" 0 names; env_each_call "ordinary"
 backup
 
+# BOUND: the leading block ends at its first line that is not a comment, a blank, an allowed set or a literal
+# assignment. The same script, once with that line literal and once not: only the first is read.
+printf '#!/bin/bash\nDEST=/srv/out\nexport BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE=%s\n' "$PASS" > "$T/backup.sh"
+run "boundary: a literal assignment stays in the leading block" 0 names; env_each_call "boundary literal"
+printf '#!/bin/bash\nDEST=$HOME/out\nexport BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE=%s\n' "$PASS" > "$T/backup.sh"
+run "boundary: a non-literal assignment ends the leading block" 3 names; never_ran "boundary non-literal"
+backup
+
 # a priority that cannot be lowered stops the script before borg runs
 mkdir -p "$T/failbin"; printf '#!/bin/sh\nexit 1\n' > "$T/failbin/ionice"; chmod +x "$T/failbin/ionice"
 rm -f "$T/argv"; PATH="$T/failbin:$T/bin:$PATH" STUB_DIR=$T STUB_PASS=$PASS BORG_ENV_SCRIPT=$T/backup.sh bash "$R/borg-census.sh" names >"$T/out" 2>"$T/err"; rc=$?
