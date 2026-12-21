@@ -90,8 +90,9 @@ numbers per archive are printed, only after every borg call and parser exited 0 
 listing prints nothing on stdout); borg's own stderr is dropped. The repository and passphrase come from the backup
 script's two `export` lines (`BORG_ENV_SCRIPT`, default `/usr/local/bin/borg-backup.sh`), read as text, never executed,
 in a strict form (bare, 'single' or "double" quoted, with no dollar sign, backquote or backslash, and a bare value with
-no tilde, brace or glob character), and only from the script's leading block of comments, `set` lines and one-line
-assignments; an export after that, or any later line that sets, unsets or declares either name, exits 3. They go into
+no tilde, brace or glob character), and only from the script's leading block: comments, blank lines, `set` with -e, -u
+or -o pipefail, and assignments whose whole value is one literal in that form. The block ends at its first other line,
+and any line after it that names `BORG_` at all exits 3 (the backup script's body never needs to). They go into
 each borg call's own environment only: not into argv, output, a trace, the parsers' environment or ionice and nice
 (the script lowers its own priority, `ionice -c3` and `renice 15`, which borg inherits; allexport is turned off first).
 Root, or the same user, can still read them from the running borg's /proc environ. Tests: the census test in `tests/` (a stub borg, a recording python3, a fake passphrase built

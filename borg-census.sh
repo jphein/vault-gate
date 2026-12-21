@@ -58,32 +58,41 @@ literal() { # the value of one accepted form, on stdout; status 1 for any other 
   elif [[ $v =~ $bare ]]; then printf '%s' "$v"
   else return 1; fi
 }
-comment='^[[:space:]]*#'
-# The two exports are read only from the script's leading block: blank lines, comments, set options and plain
-# one-line assignments. Past its first other line, any line that sets, unsets or declares either name refuses the
-# script, so an export inside a conditional, a function, a here-document or before an unset is never taken.
-head_line='^$|^#|^set( [-+][[:alpha:]]+)+$|^(export )?[[:alpha:]_][[:alnum:]_]*=[^<]*$'
-names_it='^[^#]*(unset|export -n|declare|typeset|readonly|local)[^#]*BORG_(REPO|PASSPHRASE)'
+comment='^[[:space:]]*#' blank='^[[:space:]]*$'
+# The two exports are read only from the script's leading block, which holds nothing but comments, blank lines,
+# `set` with -e, -u or -o pipefail, and assignments whose whole value is one literal in the strict form above (so no
+# command, no substitution, no `;`, no quote left open: nothing that could stop the script or hide a line in a
+# string). The block ends at the first other line. After it, a line that so much as names BORG_ refuses the
+# script (an export, an unset, a read, a quoted spelling): the backup script's body never needs to.
+set_ok='^set( -[eu]+| -o pipefail| -[eu]+o pipefail)+$'
+assign='^(export )?([[:alpha:]_][[:alnum:]_]*)=(.*)$'
 in_head=1
 while IFS= read -r line || [ -n "$line" ]; do
-  [[ $in_head -eq 1 && ! $line =~ $head_line ]] && in_head=0
-  if [[ $in_head -eq 0 && ! $line =~ $comment && ( $line =~ $names_it || $line == *BORG_REPO=* || $line == *BORG_PASSPHRASE=* ) ]]; then
-    refuse "the backup script sets or unsets the repository or passphrase outside its leading block"
-  elif [[ $line == "export BORG_REPO="* ]]; then
-    [ "$seen_repo" -eq 0 ] || refuse "the backup script sets the repository more than once"
-    bc_repo=$(literal "${line#export BORG_REPO=}") || refuse "unsupported form of the repository line"
-    seen_repo=1
-  elif [[ $line == "export BORG_PASSPHRASE="* ]]; then
-    [ "$seen_pass" -eq 0 ] || refuse "the backup script sets the passphrase more than once"
-    bc_pass=$(literal "${line#export BORG_PASSPHRASE=}") || refuse "unsupported form of the passphrase line"
-    seen_pass=1
-  elif [[ $line =~ $comment ]]; then
-    :  # a comment line, whatever it names
-  elif [[ $line == *BORG_REPO=* || $line == *BORG_PASSPHRASE=* ]]; then
-    refuse "the backup script sets the repository or passphrase in an unsupported line"
+  [[ $line =~ $comment || $line =~ $blank ]] && continue
+  if [[ $in_head -eq 1 && $line =~ $set_ok ]]; then
+    continue
   fi
+  if [[ $in_head -eq 1 && $line =~ $assign ]]; then
+    a_exp=${BASH_REMATCH[1]} a_name=${BASH_REMATCH[2]} a_val=${BASH_REMATCH[3]}
+    if a_lit=$(literal "$a_val"); then
+      case $a_name in
+        BORG_REPO)
+          [ -n "$a_exp" ] || refuse "the backup script sets the repository without export"
+          [ "$seen_repo" -eq 0 ] || refuse "the backup script sets the repository more than once"
+          bc_repo=$a_lit seen_repo=1 ;;
+        BORG_PASSPHRASE)
+          [ -n "$a_exp" ] || refuse "the backup script sets the passphrase without export"
+          [ "$seen_pass" -eq 0 ] || refuse "the backup script sets the passphrase more than once"
+          bc_pass=$a_lit seen_pass=1 ;;
+      esac
+      continue
+    fi
+    [[ $a_name == BORG_REPO || $a_name == BORG_PASSPHRASE ]] && refuse "unsupported form of the $a_name line"
+  fi
+  in_head=0
+  [[ $line == *BORG_* ]] && refuse "the backup script names BORG_ after its leading block of assignments"
 done < "$BORG_ENV_SCRIPT"
-unset line
+unset line a_exp a_name a_val a_lit
 [ -n "$bc_repo" ] || refuse "the backup script names no repository"
 [ "$seen_pass" -eq 1 ] || refuse "the backup script has no passphrase line"  # its value may be empty (no passphrase)
 

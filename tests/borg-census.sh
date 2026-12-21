@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2015,SC2016
-# (ok() always returns 0, so A && ok || bad is if-then-else here; the single-quoted forms below are meant literally)
+# shellcheck disable=SC2015,SC2016,SC2059
+# (ok() always returns 0, so A && ok || bad is if-then-else here; the single-quoted forms below are meant literally;
+# the fixture formats carry %s and \n on purpose)
 # borg-census.sh tests: a stub borg and a recording python3 wrapper on PATH, a fake backup script with a passphrase
 # built at run time (never a real one). No repository, no root, no network.
 #   tests/borg-census.sh
@@ -184,6 +185,21 @@ printf 'export BORG_REPO=/srv/fake-repo\nlogger start\nexport BORG_PASSPHRASE=%s
 run "an export after a command" 3 names; never_ran "after a command"
 printf '#!/bin/bash\n# header\nset -eu\nLOG=/var/log/x\nexport BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE="%s"\nborg create ::x /\n' "$PASS" > "$T/backup.sh"
 run "a leading block with set and other assignments" 0 names; env_each_call "leading block"
+backup
+
+# round 3: exports the shell would never run are refused, and so is any later line naming BORG_
+EXP='export BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE=%s\n'
+i=0
+for pre in 'LOG=/tmp/x; exit 0\n' "X='\n" 'set -n\n' 'set -e\nPROBE=$(false)\n'; do
+  i=$((i+1)); printf "$pre$EXP" "$PASS" > "$T/backup.sh"
+  run "an export the shell never runs ($i)" 3 names; never_ran "never runs ($i)"
+done
+for post in 'read -r BORG_PASSPHRASE < /dev/null\n' "unset BORG_'PASSPHRASE'\n"; do
+  i=$((i+1)); printf "$EXP$post" "$PASS" > "$T/backup.sh"
+  run "a later line naming BORG_ ($i)" 3 names; never_ran "later BORG_ ($i)"
+done
+printf '#!/bin/bash\n  # indented comment\n   \nset -euo pipefail\nLOG="/var/log/borg.log"\nexport BORG_REPO=/srv/fake-repo\nexport BORG_PASSPHRASE=%s\nborg create ::x /\n' "$PASS" > "$T/backup.sh"
+run "an ordinary script: indented comment, blank, set -euo pipefail, a quoted literal" 0 names; env_each_call "ordinary"
 backup
 
 # a priority that cannot be lowered stops the script before borg runs
