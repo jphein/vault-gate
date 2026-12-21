@@ -92,10 +92,12 @@ script's two `export` lines (`BORG_ENV_SCRIPT`, default `/usr/local/bin/borg-bac
 in a strict form (bare, 'single' or "double" quoted, with no dollar sign, backquote or backslash, and a bare value with
 no tilde, brace or glob character), and only from the script's leading block: comments, blank lines, `set` with -e, -u
 or -o pipefail, and assignments whose whole value is one literal in that form. The block ends at its first other line,
-and any line after it that names `BORG_` at all exits 3 (the backup script's body never needs to). Stated bound:
-the backup script is root-owned config under the operator's control, and census does not model what bash does with
-it, so a script whose shell would set other values makes census use a stale or wrong one (borg then fails or lists
-the wrong repository; counts only, no value printed). They go into
+and any later non-comment line containing the literal text `BORG_` exits 3 (a textual grammar, not bash's). Stated
+bound: the backup script is root-owned config under the operator's control, and census does not model what bash does
+with it, so a script whose shell would set other values makes census use a stale or wrong one: borg fails, or lists
+another repository it can open and census exits 0 with plausible names and counts (zero included), so a clean run
+does not prove which repository was read. Census never prints the two values or an entry path on purpose, but it
+prints repository-supplied archive names and times. They go into
 each borg call's own environment only: not into argv, output, a trace, the parsers' environment or ionice and nice
 (the script lowers its own priority, `ionice -c3` and `renice 15`, which borg inherits; allexport is turned off first).
 Root, or the same user, can still read them from the running borg's /proc environ. Tests: the census test in `tests/` (a stub borg, a recording python3, a fake passphrase built

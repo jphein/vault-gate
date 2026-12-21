@@ -21,15 +21,18 @@
 # -o pipefail, or an assignment whose whole value is one literal. The file is not executed. Only these value forms
 # are accepted: bare (no space, quote, $, backquote, backslash, #, ; & | < > ( ), tilde, brace or glob character),
 # 'single quoted' (no ' inside) or "double quoted" (no " $ backquote or backslash inside); each variable at most once.
-# Any other form, an export of either name past the leading block, or a later line naming BORG_ is refused (exit 3)
-# before borg runs.
+# Any other form, an export of either name past the leading block, or a later non-comment line containing the
+# literal text BORG_ is refused (exit 3) before borg runs. The leading block and these rules are a strict TEXTUAL
+# grammar (particular spellings and spacing), not bash's.
 #
 # BOUND (stated, not modelled): the backup script is root-owned configuration under the operator's control, and
 # this script does not model what bash does with its body or with the leading block's other assignments. A script
 # whose shell would set different values (an assignment that stops it, a later change through quoting or
-# indirection) can make census use a stale or wrong value. Then borg fails, or lists the wrong repository: the
-# output is still names and counts only, and no value is printed. A declarative credential file read by both
-# scripts would remove this bound.
+# indirection) can make census use a stale or wrong value. Then borg fails, or it lists another repository it can
+# open and census exits 0 with plausible names and counts, zero included: a clean run does not prove which
+# repository was read, nor whether that repository holds palace copies. Census never prints the two values or a
+# listed entry's path on purpose, but it does print repository-supplied archive metadata (names, start times), which
+# from the wrong repository can mislead. A declarative credential file read by both scripts removes this bound.
 #
 # The two values are handed to each borg call as that command's environment only: not exported to this shell, so
 # the parsers never see them; never in argv, never in output. Tracing and allexport are turned off before the file is
@@ -73,8 +76,8 @@ literal() { # the value of one accepted form, on stdout; status 1 for any other 
 comment='^[[:space:]]*#' blank='^[[:space:]]*$'
 # The two exports are read only from the script's leading block, which holds nothing but comments, blank lines,
 # `set` with -e, -u or -o pipefail, and assignments whose whole value is one literal in the strict form above (so no
-# command, no substitution, no `;`, no quote left open: nothing that could stop the script or hide a line in a
-# string). The block ends at the first other line. After it, a line that so much as names BORG_ refuses the
+# command, no substitution, no `;`, no quote left open). This is textual: it does not prove that bash would run
+# those assignments (a readonly name can still stop the script; see BOUND). The block ends at the first other line. After it, a line that so much as names BORG_ refuses the
 # script (an export, an unset, a read, a quoted spelling): the backup script's body never needs to. This is a
 # textual check, not a model of bash: see BOUND in the header.
 set_ok='^set( -[eu]+| -o pipefail| -[eu]+o pipefail)+$'
