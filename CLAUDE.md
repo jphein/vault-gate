@@ -78,3 +78,27 @@ tail "$XDG_RUNTIME_DIR/vault-gate.log"  # verify hook fired
 - **Headless means "no seat0 graphical session" (loginctl), never "no gnome-shell"**: familiar's lane compositor is a headless gnome-shell. Test the headless path with `tests/run.sh` (stubs) and `vault-gate.sh --dry-run` (an argument only, never the environment or the config: the hook passes none; it still writes the log and lock state); never open a real window from a test.
 - **The hook matcher is `vault-gate-match.py`**, not a grep; add a fixture for every new tripping/non-tripping shape before changing it.
 
+
+## Borg census (`borg-census.sh`)
+
+What the backup host's Borg archives hold, without opening one: `sudo ./borg-census.sh names` (archive, time, original
+and deduplicated bytes) or `sudo ./borg-census.sh count` (per archive, the count and total bytes of copies of the palace
+database: dumps under the backups dir, and the Postgres data dir it lived in on this host until 2026-05). The pattern is
+a constant in the script; any other argument (a path, a pattern, an
+archive name, a flag, `extract`) is refused with exit 22 before borg runs. Listings are read as JSON lines, and only two
+numbers per archive are printed, only after every borg call and parser exited 0 (a failure, a warning or a partial
+listing prints nothing on stdout); borg's own stderr is dropped. The repository and passphrase come from the backup
+script's two `export` lines (`BORG_ENV_SCRIPT`, default `/usr/local/bin/borg-backup.sh`), read as text, never executed,
+in a strict form (bare, 'single' or "double" quoted, with no dollar sign, backquote or backslash, and a bare value with
+no tilde, brace or glob character), and only from the script's leading block: comments, blank lines, `set` with -e, -u
+or -o pipefail, and assignments whose whole value is one literal in that form. The block ends at its first other line,
+and any later non-comment line containing the literal text `BORG_` exits 3 (a textual grammar, not bash's). Stated
+bound: the backup script is root-owned config under the operator's control, and census does not model what bash does
+with it, so a script whose shell would set other values makes census use a stale or wrong one: borg fails, or lists
+another repository it can open and census exits 0 with plausible names and counts (zero included), so a clean run
+does not prove which repository was read. Census never prints the two values or an entry path on purpose, but it
+prints repository-supplied archive names and times. They go into
+each borg call's own environment only: not into argv, output, a trace, the parsers' environment or ionice and nice
+(the script lowers its own priority, `ionice -c3` and `renice 15`, which borg inherits; allexport is turned off first).
+Root, or the same user, can still read them from the running borg's /proc environ. Tests: the census test in `tests/` (a stub borg, a recording python3, a fake passphrase built
+at run time).
