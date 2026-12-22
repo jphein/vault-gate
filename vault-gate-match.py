@@ -10,7 +10,9 @@ that mentioned the CLI opened the unlock window too (2026-11-06: four lanes, 120
 COMMAND position: the first word of a simple command after assignments, redirections, reserved words (if, while,
 !, {) and wrappers (sudo -u x / --user x, env, exec, timeout -k 1 10, nice, xargs, ...); after ; && || | ( & or a
 newline; inside an unquoted or double-quoted $( ) or backtick substitution (also in the body of an unquoted
-heredoc, which expands); or in the -c string of a shell (bash -lc '...' too). Single-quoted text (across lines
+heredoc, which expands); or in the -c string of a shell (bash -lc '...', bash --norc -c '...', bash -o x -c '...');
+as the command of find -exec; in a function body (f() { bw …; }, function f { bw …; }); or behind an alias defined
+earlier in the same text (alias b=bw; b status). Single-quoted text (across lines
 too), comments and heredoc bodies never count; a `<<EOF` inside quotes is text, not a heredoc; `for bw in …` names
 a variable; `command -v bw` only looks bw up. A remote `ssh host 'bw …'` is not local and does not count. Any
 parser failure (an unbalanced quote, a bug) falls back to the old loose match, so it fails toward gating.
@@ -155,15 +157,61 @@ def is_bw(word: str) -> bool:
 
 BW_VARS: set = set()   # variables assigned a path whose basename is bw, within the command text being judged
 VARREF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
+ALIASES: dict = {}     # alias name -> its text, within the command text being judged (judged where it is used)
+SHELL_OPERAND_LONG = {"--rcfile", "--init-file"}   # long shell options that take the next word
+FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 
 
-def head_is_bw(words: list, lits: list) -> bool:
+def nested(text: str) -> bool:
+    """Judge text that a command will run (a -c string, eval, env -S): the variables and aliases seen so far stay
+    known, and a parser failure falls back to the loose match, as at the top."""
+    try:
+        return _trips(text)
+    except Exception:
+        return bool(LOOSE.search(text))
+
+
+def shell_runs_bw(args: list) -> bool:
+    """args: the words after a shell's name. Its options come first; -c makes the first word after them the command
+    string. A long option (--norc) is never the -c flag, whatever letters it holds; -o and -O (and --rcfile,
+    --init-file) take the next word. Anything else first is a script file (or stdin): not a bw run."""
+    c, j = False, 0
+    while j < len(args):
+        a = args[j]
+        if a == "--":
+            j += 1; break
+        if a.startswith("--"):
+            j += 1 + (a in SHELL_OPERAND_LONG); continue
+        if len(a) > 1 and a[0] in "-+":
+            c = c or (a[0] == "-" and "c" in a)
+            j += 1 + a.count("o") + a.count("O"); continue
+        break
+    return c and j < len(args) and nested(args[j])
+
+
+def alias_runs_bw(name: str, rest: list, lits: list, seen: frozenset) -> bool:
+    """The alias's text stands where the name was, in front of the words that followed it (the text may hold ; or &&:
+    every command in it but the last runs on its own)."""
+    seen = seen | {name}
+    parts = list(split_commands(ALIASES[name]))
+    if not parts:
+        return head_is_bw(rest, lits, seen)
+    return any(head_is_bw(p, lits, seen) for p in parts[:-1]) or head_is_bw(parts[-1] + rest, lits, seen)
+
+
+def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
     words = [unquote(w, lits) for w in words]
+    if words and words[0] == "function" and len(words) > 2:
+        words = words[2:]                                         # function f { bw status; }: the body runs when f does
     if words and words[0] in NEVER_A_COMMAND:
         return False
+    if words and words[0] in FIND_EXEC:                           # after find's escaped semicolon the split starts a new command here
+        words = words[1:]
     i = 0
     while i < len(words):
         w = words[i]
+        if w in ALIASES and w not in seen:
+            return alias_runs_bw(w, words[i + 1:], lits, seen)
         if ASSIGN.fullmatch(w):
             name, val = w.split("=", 1)
             if is_bw(val.strip("\"'")):
@@ -187,9 +235,11 @@ def head_is_bw(words: list, lits: list) -> bool:
                 if base == "command" and (o in ("-v", "-V") or (o.startswith("-") and not o.startswith("--") and ("v" in o or "V" in o))):
                     return False                                  # a lookup, not a run
                 if base == "env" and o.startswith("--split-string="):
-                    return trips(o.split("=", 1)[1])
+                    return nested(o.split("=", 1)[1])
                 if base == "env" and (o == "-S" or o == "--split-string") and i + 1 < len(words):
-                    return trips(words[i + 1])                    # env -S 'bw status' runs the string
+                    return nested(words[i + 1])                   # env -S 'bw status' runs the string
+                if base == "env" and o == "-":
+                    i += 1; continue                              # env - (the old spelling of -i) clears the environment
                 if o.startswith("--"):
                     i += 1 + (1 if o in long_ops else 0); continue
                 if o.startswith("-") and len(o) > 1:
@@ -201,14 +251,23 @@ def head_is_bw(words: list, lits: list) -> bool:
                 i += 1
             continue
         if base in SHELLS:
-            j = i + 1
-            while j < len(words) and words[j].startswith("-"):
-                if words[j] != "--" and "c" in words[j][1:]:
-                    return j + 1 < len(words) and trips(words[j + 1])
-                j += 1
-            return False
+            return shell_runs_bw(words[i + 1:])
         if base == "eval":
-            return trips(" ".join(words[i + 1:]))
+            return nested(" ".join(words[i + 1:]))
+        if base == "find":                                        # find -exec bw {} \; runs it once per match
+            return any(o in FIND_EXEC and head_is_bw(words[k + 1:], lits, seen) for k, o in enumerate(words) if k > i)
+        if base == "alias":
+            for a in words[i + 1:]:
+                if "=" in a and not a.startswith("-"):
+                    name, text = a.split("=", 1)
+                    ALIASES[name] = text                          # judged where it is used, not where it is defined
+            return False
+        if base == "unalias":
+            for a in words[i + 1:]:
+                if a == "-a":
+                    ALIASES.clear()
+                ALIASES.pop(a, None)
+            return False
         return is_bw(w)
     return False
 
@@ -218,7 +277,7 @@ def split_commands(code: str):
     lex.whitespace_split = True
     cur = []
     for tok in lex:
-        if tok in (";", "&&", "||", "|", "&", "(", ")", ";;", "|&"):
+        if all(ch in ";&|()" for ch in tok):                  # shlex joins neighbours: "()" in f() { ...; }, "((", ");"
             if cur:
                 yield cur
             cur = []
@@ -292,7 +351,7 @@ def _trips(text: str) -> bool:
 
 
 def trips(text: str) -> bool:
-    BW_VARS.clear()
+    BW_VARS.clear(); ALIASES.clear()
     try:
         return _trips(text)
     except Exception:                                      # a parser failure never skips the gate
