@@ -88,6 +88,19 @@ pass|alias b=ls; b status
 pass|alias ll='ls -l'; ll
 pass|unalias bw
 pass|alias | grep bw
+# an alias never hides bw: it only adds a trip (review of this change)
+trip|alias bw=echo<NL>command bw status
+trip|alias bw=echo<NL>env bw status
+trip|alias bw=echo<NL>find . -exec bw status \;
+trip|alias bw=echo; bw status
+trip|f() { alias bw=echo; }; bw status
+trip|shopt -s expand_aliases<NL>alias b='echo `bw status`'<NL>b
+trip|alias b='echo $(bw status)'; b
+trip|if function f { bw status; }; then f; fi
+trip|while function f { bw status; }; do f; done
+trip|if b status; then :; fi; alias b=bw; if b status; then :; fi
+pass|alias b=ls; if b status; then :; fi
+pass|alias b=bw; unalias b; b status
 CASES
 echo "$n checks, $fails failure(s)"
 [ "$fails" = 0 ]

@@ -193,6 +193,8 @@ def alias_runs_bw(name: str, rest: list, lits: list, seen: frozenset) -> bool:
     """The alias's text stands where the name was, in front of the words that followed it (the text may hold ; or &&:
     every command in it but the last runs on its own)."""
     seen = seen | {name}
+    if LOOSE.search(ALIASES[name]):
+        return True                                               # bw anywhere in the text: `bw`, $(bw), "bw" all run here
     parts = list(split_commands(ALIASES[name]))
     if not parts:
         return head_is_bw(rest, lits, seen)
@@ -210,8 +212,14 @@ def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
     i = 0
     while i < len(words):
         w = words[i]
-        if w in ALIASES and w not in seen:
-            return alias_runs_bw(w, words[i + 1:], lits, seen)
+        if w == "function" and i + 2 < len(words):
+            i += 2; continue                                      # if function f { bw; }; then f; fi: after a reserved word too
+        if w in ALIASES and w not in seen and alias_runs_bw(w, words[i + 1:], lits, seen):
+            return True                                           # an alias only ever adds a trip: the word is also judged
+                                                                  # as itself below (alias bw=echo; command bw status runs bw,
+                                                                  # and an alias set in a function body that never ran is no
+                                                                  # alias). Expanding where the shell would not (behind a
+                                                                  # wrapper, find -exec) can only over-trip, never miss.
         if ASSIGN.fullmatch(w):
             name, val = w.split("=", 1)
             if is_bw(val.strip("\"'")):
