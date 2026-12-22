@@ -12,7 +12,8 @@ COMMAND position: the first word of a simple command after assignments, redirect
 newline; inside an unquoted or double-quoted $( ) or backtick substitution (also in the body of an unquoted
 heredoc, which expands); or in the -c string of a shell (bash -lc '...', bash --norc -c '...', bash -o x -c '...');
 as the command of find -exec; in a function body (f() { bw …; }, function f { bw …; }); or behind an alias defined
-earlier in the same text (alias b=bw; b status). Single-quoted text (across lines
+in the same text (alias b=bw; b status; an alias only adds a trip, its texts are never forgotten, and a second pass
+sees uses a loop runs after the definition). Single-quoted text (across lines
 too), comments and heredoc bodies never count; a `<<EOF` inside quotes is text, not a heredoc; `for bw in …` names
 a variable; `command -v bw` only looks bw up. A remote `ssh host 'bw …'` is not local and does not count. Any
 parser failure (an unbalanced quote, a bug) falls back to the old loose match, so it fails toward gating.
@@ -160,7 +161,13 @@ VARREF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
 ALIASES: dict = {}     # alias name -> every text it was ever given in the text being judged (judged where it is used).
                        # Only ever grows: a definition or unalias in a function body or child shell may never run, so
                        # none of them can replace or delete a text that may still be live (over-trips, never misses).
-SHELL_OPERAND_LONG = {"--rcfile", "--init-file"}   # long shell options that take the next word
+class Budget(Exception):
+    """The matcher did more work than any real command needs (aliases that expand into each other): gate it."""
+
+
+WORK = [0]
+WORK_MAX = 20000       # head_is_bw calls per verdict; real commands use well under a hundred
+EXPANDING: set = set() # aliases being expanded right now, across nested -c / eval text too (a cycle stops here)
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 
 
@@ -169,6 +176,8 @@ def nested(text: str) -> bool:
     known, and a parser failure falls back to the loose match, as at the top."""
     try:
         return _trips(text)
+    except Budget:
+        raise
     except Exception:
         return bool(LOOSE.search(text))
 
@@ -177,37 +186,35 @@ def shell_runs_bw(args: list) -> bool:
     """args: the words after a shell's name. Its options come first; -c makes the first word after them the command
     string. A long option (--norc) is never the -c flag, whatever letters it holds; -o and -O (and --rcfile,
     --init-file) take the next word. Anything else first is a script file (or stdin): not a bw run."""
-    c, j = False, 0
-    while j < len(args):
-        a = args[j]
-        if a == "--":
-            j += 1; break
-        if a.startswith("--"):
-            j += 1 + (a in SHELL_OPERAND_LONG); continue
-        if len(a) > 1 and a[0] in "-+":
-            c = c or (a[0] == "-" and "c" in a)
-            j += 1 + a.count("o") + a.count("O"); continue
-        break
-    return c and j < len(args) and nested(args[j])
+    for j, a in enumerate(args):
+        if len(a) > 1 and a[0] == "-" and a[1] != "-" and "c" in a[1:]:
+            # every later word that is not an option may be the command string: options are not parsed further,
+            # since -o and -O may or may not take a word (bash -o -c) and zsh takes --emulate sh; over-trips only
+            return any(nested(x) for x in args[j + 1:] if not x.startswith(("-", "+")))
+    return False
 
 
 def alias_runs_bw(name: str, rest: list, lits: list, seen: frozenset) -> bool:
     """The alias's text stands where the name was, in front of the words that followed it (the text may hold ; or &&:
     every command in it but the last runs on its own)."""
-    seen = seen | {name}
-    for text in list(ALIASES[name]):
-        if LOOSE.search(text):
-            return True                                           # bw anywhere in the text: `bw`, $(bw), "bw" all run here
-        parts = list(split_commands(text))
-        if not parts:
-            if head_is_bw(rest, lits, seen):
-                return True
-        elif any(head_is_bw(p, lits, seen) for p in parts[:-1]) or head_is_bw(parts[-1] + rest, lits, seen):
-            return True
-    return False
+    if name in EXPANDING:
+        return False                                              # a cycle: the word is still judged as itself
+    EXPANDING.add(name)
+    try:
+        for text in list(ALIASES[name]):
+            if LOOSE.search(text):
+                return True                                       # bw anywhere in the text: `bw`, $(bw), "bw" all run here
+            if nested(text + (" " + shlex.join(rest) if rest else "")):
+                return True                                       # the whole scanner: $( ), backticks, paths (/x/bw)
+        return False
+    finally:
+        EXPANDING.discard(name)
 
 
 def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
+    WORK[0] += 1
+    if WORK[0] > WORK_MAX:
+        raise Budget()
     words = [unquote(w, lits) for w in words]
     if words and words[0] == "function" and len(words) > 2:
         words = words[2:]                                         # function f { bw status; }: the body runs when f does
@@ -274,7 +281,8 @@ def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
             for a in words[i + 1:]:
                 if "=" in a and not a.startswith("-"):
                     name, text = a.split("=", 1)
-                    ALIASES.setdefault(name, []).append(text)     # judged where it is used, not where it is defined
+                    if text not in ALIASES.setdefault(name, []):
+                        ALIASES[name].append(text)                # judged where it is used, not where it is defined
             return False
         if base == "unalias":
             return False                                          # never forgets a text: this unalias may not run
@@ -361,9 +369,13 @@ def _trips(text: str) -> bool:
 
 
 def trips(text: str) -> bool:
-    BW_VARS.clear(); ALIASES.clear()
+    BW_VARS.clear(); ALIASES.clear(); EXPANDING.clear(); WORK[0] = 0
     try:
-        return _trips(text)
+        # a second pass with what the first learned: a loop can use an alias or variable before the line that sets
+        # it (for i in 1 2; do eval b; alias b=bw; done); in straight code this over-trips, never misses
+        return _trips(text) or (bool(ALIASES or BW_VARS) and _trips(text))
+    except Budget:
+        return True
     except Exception:                                      # a parser failure never skips the gate
         return bool(LOOSE.search(text))
 

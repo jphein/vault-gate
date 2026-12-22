@@ -8,7 +8,7 @@ set -uo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"; fails=0; n=0
 check() { # want (trip|pass), command text (<NL> = newline)
   local want=$1 cmd=${2//<NL>/$'\n'} out rc
-  out=$(python3 -I "$R/vault-gate-match.py" "$cmd" 2>&1); rc=$?
+  out=$(timeout 10 python3 -I "$R/vault-gate-match.py" "$cmd" 2>&1); rc=$?   # a hang is a failure, not a hung suite
   n=$((n+1))
   if { [ "$want" = trip ] && [ "$rc" = 0 ] && [ "$out" = TRIP ]; } || { [ "$want" = pass ] && [ "$rc" = 1 ] && [ "$out" = PASS ]; }; then
     echo "ok:   $want $cmd"
@@ -108,6 +108,24 @@ trip|shopt -s expand_aliases<NL>alias b=bw<NL>f() { unalias -a; }<NL>b status
 trip|shopt -s expand_aliases<NL>alias b=bw<NL>bash -c 'unalias -a'<NL>b status
 trip|alias b=bw; alias b=echo; b status
 pass|alias b=echo; alias b=ls; b status
+# shell options that may or may not take a word; zsh --emulate
+trip|bash -o -c 'bw status'
+trip|bash -O -c 'bw status'
+trip|zsh --emulate sh -c 'bw status'
+trip|bash -o pipefail -O extglob -lc 'bw status'
+# an alias body is judged by the whole scanner: substitutions and paths
+trip|shopt -s expand_aliases<NL>alias b='echo `/tmp/bw status`'<NL>b
+trip|shopt -s expand_aliases<NL>alias b='echo "$(/tmp/bw status)"'<NL>b
+trip|alias b='/opt/x/bw'; b status
+# use before the definition a loop runs first; cycles end
+trip|shopt -s expand_aliases<NL>for i in 1 2; do eval b; alias b=bw; done
+trip|b status; alias b=bw
+pass|alias a='eval a' a='eval a'; a
+pass|alias a='b; b' b='a; a'; a
 CASES
+# a chain of aliases that each expand the next twice: 2^40 paths; the work budget ends it, and the end gates
+blow="alias"; for i in $(seq 0 39); do blow="$blow a$i='a$((i+1)); a$((i+1))'"; done; blow="$blow; a0"
+s=$(date +%s); out=$(timeout 20 python3 -I "$R/vault-gate-match.py" "$blow" 2>&1); rc=$?; e=$(( $(date +%s) - s ))
+n=$((n+1)); if [ "$rc" = 0 ] && [ "$out" = TRIP ] && [ "$e" -le 10 ]; then echo "ok:   trip alias blow-up in ${e}s"; else echo "FAIL: alias blow-up rc=$rc '$out' ${e}s"; fails=$((fails+1)); fi
 echo "$n checks, $fails failure(s)"
 [ "$fails" = 0 ]
