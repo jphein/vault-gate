@@ -176,8 +176,8 @@ def nested(text: str) -> bool:
     known, and a parser failure falls back to the loose match, as at the top."""
     try:
         return _trips(text)
-    except Budget:
-        raise
+    except (Budget, RecursionError):
+        raise                                                     # too deep or too much work: the top level gates it
     except Exception:
         return bool(LOOSE.search(text))
 
@@ -190,7 +190,7 @@ def shell_runs_bw(args: list) -> bool:
         if len(a) > 1 and a[0] == "-" and a[1] != "-" and "c" in a[1:]:
             # every later word that is not an option may be the command string: options are not parsed further,
             # since -o and -O may or may not take a word (bash -o -c) and zsh takes --emulate sh; over-trips only
-            return any(nested(x) for x in args[j + 1:] if not x.startswith(("-", "+")))
+            return any(nested(x) for x in args[j + 1:])           # every later word, options too: -c -- '-; bw'
     return False
 
 
@@ -374,7 +374,7 @@ def trips(text: str) -> bool:
         # a second pass with what the first learned: a loop can use an alias or variable before the line that sets
         # it (for i in 1 2; do eval b; alias b=bw; done); in straight code this over-trips, never misses
         return _trips(text) or (bool(ALIASES or BW_VARS) and _trips(text))
-    except Budget:
+    except (Budget, RecursionError):                       # an alias chain deeper than the stack is no reason to pass
         return True
     except Exception:                                      # a parser failure never skips the gate
         return bool(LOOSE.search(text))

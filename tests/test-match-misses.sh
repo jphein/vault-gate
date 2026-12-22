@@ -122,7 +122,13 @@ trip|shopt -s expand_aliases<NL>for i in 1 2; do eval b; alias b=bw; done
 trip|b status; alias b=bw
 pass|alias a='eval a' a='eval a'; a
 pass|alias a='b; b' b='a; a'; a
+trip|bash --norc -c -- '-; bw status'
+trip|bash -c '+x; bw status'
 CASES
+# a deep acyclic alias chain (1200 links) ends in bw: deeper than the stack, so it gates
+deep="shopt -s expand_aliases"$'\n'"alias"; for i in $(seq 0 1199); do deep="$deep a$i=a$((i+1))"; done; deep="$deep a1200=bw"$'\n'"a0 status"
+out=$(timeout 20 python3 -I "$R/vault-gate-match.py" "$deep" 2>&1); rc=$?
+n=$((n+1)); if [ "$rc" = 0 ] && [ "$out" = TRIP ]; then echo "ok:   trip deep alias chain"; else echo "FAIL: deep alias chain rc=$rc '$out'"; fails=$((fails+1)); fi
 # a chain of aliases that each expand the next twice: 2^40 paths; the work budget ends it, and the end gates
 blow="alias"; for i in $(seq 0 39); do blow="$blow a$i='a$((i+1)); a$((i+1))'"; done; blow="$blow; a0"
 s=$(date +%s); out=$(timeout 20 python3 -I "$R/vault-gate-match.py" "$blow" 2>&1); rc=$?; e=$(( $(date +%s) - s ))
