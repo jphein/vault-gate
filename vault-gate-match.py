@@ -157,7 +157,9 @@ def is_bw(word: str) -> bool:
 
 BW_VARS: set = set()   # variables assigned a path whose basename is bw, within the command text being judged
 VARREF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
-ALIASES: dict = {}     # alias name -> its text, within the command text being judged (judged where it is used)
+ALIASES: dict = {}     # alias name -> every text it was ever given in the text being judged (judged where it is used).
+                       # Only ever grows: a definition or unalias in a function body or child shell may never run, so
+                       # none of them can replace or delete a text that may still be live (over-trips, never misses).
 SHELL_OPERAND_LONG = {"--rcfile", "--init-file"}   # long shell options that take the next word
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 
@@ -193,12 +195,16 @@ def alias_runs_bw(name: str, rest: list, lits: list, seen: frozenset) -> bool:
     """The alias's text stands where the name was, in front of the words that followed it (the text may hold ; or &&:
     every command in it but the last runs on its own)."""
     seen = seen | {name}
-    if LOOSE.search(ALIASES[name]):
-        return True                                               # bw anywhere in the text: `bw`, $(bw), "bw" all run here
-    parts = list(split_commands(ALIASES[name]))
-    if not parts:
-        return head_is_bw(rest, lits, seen)
-    return any(head_is_bw(p, lits, seen) for p in parts[:-1]) or head_is_bw(parts[-1] + rest, lits, seen)
+    for text in list(ALIASES[name]):
+        if LOOSE.search(text):
+            return True                                           # bw anywhere in the text: `bw`, $(bw), "bw" all run here
+        parts = list(split_commands(text))
+        if not parts:
+            if head_is_bw(rest, lits, seen):
+                return True
+        elif any(head_is_bw(p, lits, seen) for p in parts[:-1]) or head_is_bw(parts[-1] + rest, lits, seen):
+            return True
+    return False
 
 
 def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
@@ -268,14 +274,10 @@ def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
             for a in words[i + 1:]:
                 if "=" in a and not a.startswith("-"):
                     name, text = a.split("=", 1)
-                    ALIASES[name] = text                          # judged where it is used, not where it is defined
+                    ALIASES.setdefault(name, []).append(text)     # judged where it is used, not where it is defined
             return False
         if base == "unalias":
-            for a in words[i + 1:]:
-                if a == "-a":
-                    ALIASES.clear()
-                ALIASES.pop(a, None)
-            return False
+            return False                                          # never forgets a text: this unalias may not run
         return is_bw(w)
     return False
 

@@ -100,7 +100,14 @@ trip|if function f { bw status; }; then f; fi
 trip|while function f { bw status; }; do f; done
 trip|if b status; then :; fi; alias b=bw; if b status; then :; fi
 pass|alias b=ls; if b status; then :; fi
-pass|alias b=bw; unalias b; b status
+trip|alias b=bw; unalias b; b status
+# alias state only grows: a definition or unalias that may never run forgets nothing
+trip|shopt -s expand_aliases<NL>alias b=bw<NL>f() { alias b=echo; }<NL>b status
+trip|shopt -s expand_aliases<NL>alias b=bw<NL>f() { unalias b; }<NL>b status
+trip|shopt -s expand_aliases<NL>alias b=bw<NL>f() { unalias -a; }<NL>b status
+trip|shopt -s expand_aliases<NL>alias b=bw<NL>bash -c 'unalias -a'<NL>b status
+trip|alias b=bw; alias b=echo; b status
+pass|alias b=echo; alias b=ls; b status
 CASES
 echo "$n checks, $fails failure(s)"
 [ "$fails" = 0 ]
