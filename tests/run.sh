@@ -6,6 +6,7 @@ set -uo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"; fails=0
 bad() { echo "FAIL: $*"; fails=$((fails+1)); }; ok() { echo "ok:   $*"; }
 python3 -I "$R/vault-gate-match.py" --test "$R/tests/match-fixtures.txt" | tail -1 | grep -q '^0 failure' && ok "matcher fixtures" || bad "matcher fixtures"
+bash "$R/tests/test-match-misses.sh" >/dev/null && ok "matcher misses (shell options, find -exec, functions, aliases)" || bad "matcher misses"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p "$T/bin" "$T/run"; chmod 700 "$T/run"
 # Explicit verdict: the matcher's LAST act prints exactly TRIP (exit 0) or PASS (exit 1) on stdout, so a caller can
 # require the word as well as the exit code.
