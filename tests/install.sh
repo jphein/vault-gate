@@ -8,12 +8,14 @@ bad() { echo "FAIL: $*"; fails=$((fails+1)); }; ok() { echo "ok:   $*"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 REALHOME="$HOME"
 umask 022
-T="$(mktemp -d)"; trap 'rm -rf "${T:?}"' EXIT
+# the installer refuses a HOME under a /tmp-style directory, so the fake ones live in the runtime dir (or HOME)
+T="$(mktemp -d "${XDG_RUNTIME_DIR:-$HOME}/vg-test.XXXXXX")"; STICKY="$(mktemp -d /tmp/vg-sticky.XXXXXX)"
+trap 'rm -rf "${T:?}" "${STICKY:?}"' EXIT
 mkdir -p "$T/bin" "$T/run" "$T/repo"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/secret-tool"; chmod +x "$T/bin/secret-tool"   # uninstall never reaches the keyring
 
 cp "$R/install.sh" "$R/uninstall.sh" "$R/bw-wrapper.sh" "$T/repo/"
-[ ! -f "$R/install-paths.sh" ] || cp "$R/install-paths.sh" "$T/repo/"
+[ ! -f "$R/install-paths.sh" ] || cp "$R/install-paths.sh" "$T/repo/"   # only an older installer has one
 g() { git -C "$T/repo" -c user.email=t@t -c user.name=t -c core.hooksPath=/dev/null "$@"; }
 g init -q && g add -A && g commit -qm seed
 WANT="$(g cat-file blob HEAD:bw-wrapper.sh | sha256sum)"
@@ -125,9 +127,9 @@ check "a world-writable HOME: refused" '[ $RC -ne 0 ] && untouched'
 newhome linklocal; mv "$H/.local" "$H/real-local"; ln -s "$H/real-local" "$H/.local"; inenv install.sh
 check "a symlinked ancestor: refused, nothing written through it" '[ $RC -ne 0 ] && grep -q "is a symlink" "$T/out" && [ ! -e "$H/real-local/lib" ]'
 newhome otherowner; mkdir -p "$H/.local/lib" "$T/otherbin"
-printf '#!/bin/sh\nfor a; do p=$a; done\ncase "$p" in */.local/lib) echo "0 755";; *) exec /usr/bin/stat "$@";; esac\n' > "$T/otherbin/stat"; chmod +x "$T/otherbin/stat"
+printf '#!/bin/sh\nfor a; do p=$a; done\ncase "$p" in */.local/lib) echo "12345 755";; *) exec /usr/bin/stat "$@";; esac\n' > "$T/otherbin/stat"; chmod +x "$T/otherbin/stat"
 inenv install.sh PATH="$T/otherbin:$T/bin:/usr/bin:/bin"
-check "an ancestor owned by someone else: refused" '[ $RC -ne 0 ] && grep -q "not owned by this user" "$T/out" && untouched'
+check "an ancestor owned by someone else: refused" '[ $RC -ne 0 ] && grep -q "neither root nor this user" "$T/out" && untouched'
 newhome umask; rmdir "$H/.local/bin"; ( umask 002; inenv install.sh; exit $RC ); RC=$?
 check "under umask 002 the directories it makes are 0755" '[ $RC -eq 0 ] && [ "$(stat -c %a "$H/.local/bin" "$H/.local/lib" "${COPY%/*}" | sort -u)" = 755 ]'
 
@@ -147,5 +149,47 @@ newhome changed; inenv install.sh; echo '# someone changed it' >> "$COPY"; inenv
 check "uninstall keeps a copy that no longer matches its record" '[ $RC -eq 0 ] && [ -f "$COPY" ] && [ -f "$COPY.sha256" ] && grep -q "skipped" "$T/out"'
 newhome links; inenv install.sh; ln -sfn /usr/bin/true "$H/.claude/scripts/vault-login.sh"; inenv uninstall.sh
 check "uninstall removes its four script links and keeps the one repointed elsewhere" '[ $RC -eq 0 ] && [ "$(ls -A "$H/.claude/scripts")" = vault-login.sh ]'
+
+# above HOME too: whoever can write a parent can swap the whole HOME
+under() { H="$1/home"; mkdir -p "$H/.local/bin"; COPY="$H/.local/lib/vault-gate/bw"; LINK="$H/.local/bin/bw"; roots '~/Projects'; }
+under "$T/wparent"; chmod g+w "$T/wparent"; inenv install.sh
+check "a HOME under a group-writable parent: refused, nothing written" '[ $RC -ne 0 ] && grep -q "group- or world-writable" "$T/out" && untouched'
+inenv uninstall.sh
+check "and uninstall refuses there" '[ $RC -ne 0 ] && grep -q "nothing removed" "$T/out"'
+under "$STICKY"; inenv install.sh
+check "a HOME under a sticky /tmp: refused" '[ $RC -ne 0 ] && untouched'
+
+# the two embedded copies of the chain check are one text
+helper() { sed -n '/^# >>> chain_safe/,/^# <<< chain_safe/p' "$T/repo/$1"; }
+check "install.sh and uninstall.sh carry the same chain check" '[ -n "$(helper install.sh)" ] && [ "$(helper install.sh)" = "$(helper uninstall.sh)" ]'
+# nothing else from the working tree runs before the commit check: a planted helper is not loaded
+newhome planted; printf 'touch "%s/planted-ran"\nchain_safe() { :; }\n' "$T" > "$T/repo/install-paths.sh"; inenv install.sh
+check "a helper file planted in the checkout is never run" '[ $RC -eq 0 ] && [ ! -e "$T/planted-ran" ]'
+rm -f "$T/repo/install-paths.sh"
+
+# a link that only shares the wrapper's file name is someone else's
+newhome samename; mkdir -p "$T/elsewhere"; echo other > "$T/elsewhere/bw-wrapper.sh"; ln -s "$T/elsewhere/bw-wrapper.sh" "$LINK"; inenv install.sh
+check "a link to another bw-wrapper.sh: install leaves it, and says the copy is not in use" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$T/elsewhere/bw-wrapper.sh" ] && grep -q "does NOT run the installed copy" "$T/out"'
+inenv uninstall.sh
+check "and uninstall leaves it" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$T/elsewhere/bw-wrapper.sh" ]'
+
+# uninstall: the other places it touches
+BEGIN='# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>'
+rc_with_block() { printf 'keep-before\n%s\nexport X=1\n# <<< vault-gate PATH <<<\nkeep-after\n' "$BEGIN" > "$1"; }
+HOOKS='{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"bash vault-gate.sh"}]}]}}'
+
+newhome claude; inenv install.sh; mv "$H/.claude" "$H/real-claude"; ln -s "$H/real-claude" "$H/.claude"; inenv uninstall.sh
+check "a linked .claude: uninstall refuses and removes nothing" '[ $RC -ne 0 ] && [ -L "$H/real-claude/scripts/vault-gate.sh" ] && [ -f "$COPY" ] && [ -L "$LINK" ]'
+
+newhome config; inenv install.sh; printf 'touch "%s/config-ran"\nSTORAGE=keyring\n' "$T" > "$H/.config/vault-gate/config"; inenv uninstall.sh
+check "a config holding commands is not executed" '[ $RC -eq 0 ] && [ ! -e "$T/config-ran" ] && [ ! -e "$COPY" ]'
+
+newhome rcfiles; rc_with_block "$H/.bashrc"; chmod 600 "$H/.bashrc"; rc_with_block "$T/dotfiles.profile"; ln -s "$T/dotfiles.profile" "$H/.profile"
+mkdir -p "$H/.claude"; printf '%s' "$HOOKS" > "$H/.claude/settings.local.json"; inenv uninstall.sh
+check "a plain rc file loses the block and keeps its mode" '[ $RC -eq 0 ] && [ "$(cat "$H/.bashrc")" = "$(printf "keep-before\nkeep-after")" ] && [ "$(stat -c %a "$H/.bashrc")" = 600 ]'
+check "a linked rc file and its target are left alone" '[ -L "$H/.profile" ] && grep -qF "$BEGIN" "$T/dotfiles.profile"'
+check "the hook leaves a plain settings.local.json" '! grep -q vault-gate "$H/.claude/settings.local.json" && grep -q PreToolUse "$H/.claude/settings.local.json"'
+newhome settingslink; mkdir -p "$H/.claude"; printf '%s' "$HOOKS" > "$T/victim.json"; ln -s "$T/victim.json" "$H/.claude/settings.local.json"; inenv uninstall.sh
+check "a linked settings.local.json is not written through" '[ $RC -eq 0 ] && [ "$(cat "$T/victim.json")" = "$HOOKS" ] && [ -L "$H/.claude/settings.local.json" ]'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

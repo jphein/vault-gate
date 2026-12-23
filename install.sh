@@ -53,8 +53,34 @@ INSTALLED="$INSTALL_DIR/bw"
 WRAPPER_SRC="$REPO_ROOT/bw-wrapper.sh"
 LOCAL_BIN="$HOME/.local/bin"
 sha() { sha256sum < "$1" | cut -d' ' -f1; }
-# shellcheck source=install-paths.sh
-. "$REPO_ROOT/install-paths.sh"
+# >>> chain_safe (the same text in install.sh and uninstall.sh; tests/install.sh compares them)
+# chain_safe DIR [create]: every component from / down to DIR is a real directory (no link), owned by root or this
+# user and not group- or world-writable (a sticky /tmp-style one included): whoever can write an ancestor can swap
+# what is under it. A missing component ends the walk, or with "create" is made 0755 and then checked like the rest.
+chain_safe() {
+    local dir="$1" create="${2:-}" p=/ rest owner mode
+    case "$dir" in
+        /*) rest="${dir#/}" ;;
+        *) echo "  ERROR: $dir is not an absolute path" >&2; return 1 ;;
+    esac
+    while :; do
+        [ ! -L "$p" ] || { echo "  ERROR: $p is a symlink" >&2; return 1; }
+        if [ ! -e "$p" ]; then
+            [ "$create" = create ] || return 0
+            install -d -m 0755 "$p" || return 1
+        fi
+        [ -d "$p" ] || { echo "  ERROR: $p is not a directory" >&2; return 1; }
+        read -r owner mode < <(stat -c '%u %a' -- "$p") || return 1
+        [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ] \
+            || { echo "  ERROR: $p is owned by neither root nor this user (uid $owner)" >&2; return 1; }
+        (( (8#$mode & 8#022) == 0 )) \
+            || { echo "  ERROR: $p is group- or world-writable (mode $mode): 'chmod go-w $p', then run again" >&2; return 1; }
+        [ -n "$rest" ] || return 0
+        p="${p%/}/${rest%%/*}"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+    done
+}
+# <<< chain_safe
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD)" \
     || { echo "  ERROR: $REPO_ROOT is not a git checkout, so the wrapper cannot be verified: nothing installed" >&2; exit 1; }
 WANT="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:bw-wrapper.sh" | sha256sum | cut -d' ' -f1)"
@@ -145,9 +171,9 @@ if [ -e "$WRAPPER_TARGET" ] && [ ! -L "$WRAPPER_TARGET" ]; then
     echo "           Move or remove it, then re-run install.sh."
 elif [ "$LINKED" = "$INSTALLED" ]; then
     echo "  wrapper already linked: $WRAPPER_TARGET -> $INSTALLED"
-elif [ -n "$LINKED" ] && [ "${LINKED##*/}" != bw-wrapper.sh ]; then
-    echo "  WARNING: $WRAPPER_TARGET is a link to $LINKED, not a vault-gate wrapper — leaving it alone."
-    echo "           Remove it, then re-run install.sh."
+elif [ -n "$LINKED" ] && [ "$LINKED" != "$WRAPPER_SRC" ] && [ "$LINKED" != "$(realpath -m "$WRAPPER_SRC")" ]; then
+    echo "  WARNING: $WRAPPER_TARGET is a link to $LINKED, not this checkout's wrapper — leaving it alone."
+    echo "           It does NOT run the installed copy. Remove it, then re-run install.sh."
 else
     rm -f "$WRAPPER_TARGET"
     ln -s "$INSTALLED" "$WRAPPER_TARGET"
