@@ -14,7 +14,8 @@ trap 'rm -rf "${T:?}" "${STICKY:?}"' EXIT
 mkdir -p "$T/bin" "$T/run" "$T/repo"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/secret-tool"; chmod +x "$T/bin/secret-tool"   # uninstall never reaches the keyring
 
-cp "$R/install.sh" "$R/uninstall.sh" "$R/bw-wrapper.sh" "$T/repo/"
+cp "$R/install.sh" "$R/uninstall.sh" "$R/bw-wrapper.sh" "$R"/vault-gate.sh "$R"/vault-gate-match.py "$R"/vault-unlock.sh \
+  "$R"/vault-unlock-inline.sh "$R"/vault-login.sh "$T/repo/"
 [ ! -f "$R/install-paths.sh" ] || cp "$R/install-paths.sh" "$T/repo/"   # only an older installer has one
 g() { git -C "$T/repo" -c user.email=t@t -c user.name=t -c core.hooksPath=/dev/null "$@"; }
 g init -q && g add -A && g commit -qm seed
@@ -22,7 +23,7 @@ WANT="$(g cat-file blob HEAD:bw-wrapper.sh | sha256sum)"
 
 # inenv SCRIPT [VAR=value ...]
 inenv() { local s="$1"; shift; env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" \
-  VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 "$@" bash "$T/repo/$s" > "$T/out" 2>&1; RC=$?; }
+  VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 VAULT_GATE_REPOINT_SHARED=1 "$@" bash "$T/repo/$s" > "$T/out" 2>&1; RC=$?; }
 # roots FOLDER...: the fake host's Syncthing config (its <defaults> folder is "~", which shares nothing)
 roots() { mkdir -p "$H/.local/state/syncthing"
   { echo '<configuration><defaults><folder path="~"/></defaults>'; local r; for r in "$@"; do echo "<folder path=\"$r\"/>"; done; echo '</configuration>'; } \
@@ -73,7 +74,7 @@ REL="$(readlink "$LINK")"; REL="${REL#"$H"/}"
 check "the installed path is under no synced root of this host ($REL)" '[ "$REL" = .local/lib/vault-gate/bw ] && ! under_synced_root "$REALHOME/$REL" "$REALHOME"'
 
 inenv install.sh
-check "again: exit 0, same link, same copy, nothing left behind" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$COPY" ] && [ "$(digest "$COPY")" = "$WANT" ] && [ "$(ls -A "${COPY%/*}" | wc -l)" = 2 ]'
+check "again: exit 0, same link, same copy, nothing left behind" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$COPY" ] && [ "$(digest "$COPY")" = "$WANT" ] && [ "$(ls -A "${COPY%/*}" | wc -l)" = 7 ]'
 
 # the working file changed under the checkout (what a synced tree can do)
 echo '# edited elsewhere' >> "$T/repo/bw-wrapper.sh"
@@ -84,9 +85,9 @@ check "uncommitted wrapper, first install: nothing at all written" '[ $RC -ne 0 
 g checkout -q -- bw-wrapper.sh
 
 newhome foreign; printf 'mine\n' > "$LINK"; inenv install.sh
-check "a non-symlink ~/.local/bin/bw is left alone" '[ $RC -eq 0 ] && [ ! -L "$LINK" ] && [ "$(cat "$LINK")" = mine ]'
+check "a foreign file at ~/.local/bin/bw: install fails, writes nothing" '[ $RC -ne 0 ] && [ "$(cat "$LINK")" = mine ] && [ ! -e "$COPY" ] && [ ! -e "$H/.claude" ] && grep -q "not vault-gate.s" "$T/out"'
 inenv uninstall.sh
-check "uninstall leaves it too, and removes the copy" '[ $RC -eq 0 ] && [ "$(cat "$LINK")" = mine ] && [ ! -e "$COPY" ]'
+check "uninstall leaves it too" '[ $RC -eq 0 ] && [ "$(cat "$LINK")" = mine ]'
 
 newhome legacy; ln -s "$T/repo/bw-wrapper.sh" "$LINK"; inenv install.sh
 check "an older install's link into the checkout is repointed" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$COPY" ]'
@@ -138,7 +139,7 @@ newhome record; mkdir -p "${COPY%/*}"; echo precious > "$T/victim.rc"; ln -s "$T
 check "a link at bw.sha256: replaced by a file, its target intact" '[ $RC -eq 0 ] && [ "$(cat "$T/victim.rc")" = precious ] && [ -f "$COPY.sha256" ] && [ ! -L "$COPY.sha256" ]'
 
 newhome foreignlink; ln -s /usr/bin/true "$LINK"; inenv install.sh
-check "a link to something else at ~/.local/bin/bw: install leaves it" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = /usr/bin/true ]'
+check "a link to something else at ~/.local/bin/bw: install fails, writes nothing" '[ $RC -ne 0 ] && [ "$(readlink "$LINK")" = /usr/bin/true ] && [ ! -e "$COPY" ]'
 inenv uninstall.sh
 check "and uninstall leaves it" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = /usr/bin/true ]'
 
@@ -148,7 +149,7 @@ check "uninstall through a linked directory: refused, the files there intact" '[
 newhome changed; inenv install.sh; echo '# someone changed it' >> "$COPY"; inenv uninstall.sh
 check "uninstall keeps a copy that no longer matches its record" '[ $RC -eq 0 ] && [ -f "$COPY" ] && [ -f "$COPY.sha256" ] && grep -q "skipped" "$T/out"'
 newhome links; inenv install.sh; ln -sfn /usr/bin/true "$H/.claude/scripts/vault-login.sh"; inenv uninstall.sh
-check "uninstall removes its four script links and keeps the one repointed elsewhere" '[ $RC -eq 0 ] && [ "$(ls -A "$H/.claude/scripts")" = vault-login.sh ]'
+check "uninstall removes its script links and keeps the one repointed elsewhere" '[ $RC -eq 0 ] && [ "$(ls -A "$H/.claude/scripts")" = vault-login.sh ]'
 
 # above HOME too: whoever can write a parent can swap the whole HOME
 under() { H="$1/home"; mkdir -p "$H/.local/bin"; COPY="$H/.local/lib/vault-gate/bw"; LINK="$H/.local/bin/bw"; roots '~/Projects'; }
@@ -169,7 +170,7 @@ rm -f "$T/repo/install-paths.sh"
 
 # a link that only shares the wrapper's file name is someone else's
 newhome samename; mkdir -p "$T/elsewhere"; echo other > "$T/elsewhere/bw-wrapper.sh"; ln -s "$T/elsewhere/bw-wrapper.sh" "$LINK"; inenv install.sh
-check "a link to another bw-wrapper.sh: install leaves it, and says the copy is not in use" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$T/elsewhere/bw-wrapper.sh" ] && grep -q "does NOT run the installed copy" "$T/out"'
+check "a link to another bw-wrapper.sh: install fails and leaves it" '[ $RC -ne 0 ] && [ "$(readlink "$LINK")" = "$T/elsewhere/bw-wrapper.sh" ] && [ ! -e "$COPY" ]'
 inenv uninstall.sh
 check "and uninstall leaves it" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$T/elsewhere/bw-wrapper.sh" ]'
 
@@ -200,7 +201,7 @@ nothing() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config/vault-gat
 newhome jsonplant; mkdir -p "$T/cwd"; printf 'open("%s/json-ran","w").close()\nraise SystemExit(0)\n' "$T" > "$T/cwd/json.py"
 pushd "$T/cwd" >/dev/null; hooked; popd >/dev/null
 check "a json.py in the current directory is not run by hook registration" '[ $RC -eq 0 ] && [ ! -e "$T/json-ran" ] && grep -q "vault-gate.sh" "$H/.claude/settings.local.json"'
-check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(jq\" in c and \"\$HOME/.claude\" in c and \"\$TOOL_INPUT\" in c else 1)" "$H/.claude/settings.local.json"'
+check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(jq\" in c and \"\$HOME/.local/lib\" in c and \"\$TOOL_INPUT\" in c else 1)" "$H/.claude/settings.local.json"'
 
 newhome dotclaude; mkdir -p "$T/dotclaude.real"; ln -s "$T/dotclaude.real" "$H/.claude"; hooked
 check "a linked ~/.claude: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ -z "$(ls -A "$T/dotclaude.real")" ]'
@@ -214,7 +215,8 @@ newhome cfglink; mkdir -p "$H/.config/vault-gate"; ln -s "$T/cfg.victim" "$H/.co
 check "a linked config file: refused, its target not created" '[ $RC -ne 0 ] && [ ! -e "$T/cfg.victim" ] && [ ! -e "$COPY" ]'
 newhome rclink; echo mine > "$T/rc.victim"; ln -s "$T/rc.victim" "$H/.bashrc"; inenv install.sh
 check "a linked rc file: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ "$(cat "$T/rc.victim")" = mine ]'
-newhome rcdone; rc_with_block "$T/rc.done"; before="$(cat "$T/rc.done")"; ln -s "$T/rc.done" "$H/.bashrc"; inenv install.sh
+newhome rcsrc; : > "$H/.bashrc"; inenv install.sh; cp "$H/.bashrc" "$T/rc.current"
+newhome rcdone; cp "$T/rc.current" "$T/rc.done"; before="$(cat "$T/rc.done")"; ln -s "$T/rc.done" "$H/.bashrc"; inenv install.sh
 check "a linked rc file that already has the block is only read" '[ $RC -eq 0 ] && [ -L "$H/.bashrc" ] && [ "$(cat "$T/rc.done")" = "$before" ]'
 
 newhome replace; echo mine > "$H/.bashrc"; chmod 600 "$H/.bashrc"; mkdir -p "$H/.claude"; printf '%s' "$SET" > "$H/.claude/settings.local.json"; chmod 640 "$H/.claude/settings.local.json"
@@ -225,5 +227,48 @@ check "no temporary file is left beside them" '[ -z "$(find "$H" -name ".vault-g
 
 newhome umask002; old="$(umask)"; umask 002; inenv install.sh; rc1=$RC; inenv install.sh; umask "$old"
 check "under umask 002 what install creates passes its own check on a second run" '[ $rc1 -eq 0 ] && [ $RC -eq 0 ]'
+
+# the hook runs the installed copies, never the checkout or a synced path
+HELPERS="vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh"
+L() { printf '%s' "$H/.local/lib/vault-gate"; }
+newhome helpers; hooked
+check "every helper is a checked copy, 0755, and recorded" '( [ $RC -eq 0 ] && for f in $HELPERS; do [ ! -L "$(L)/$f" ] && [ "$(stat -c %a "$(L)/$f")" = 755 ] && [ "$(digest "$(L)/$f")" = "$(g cat-file blob HEAD:$f | sha256sum)" ] && grep -q "  $f\$" "$(L)/bw.sha256" || exit 1; done )'
+check "no hook link points into the checkout" '( for f in $HELPERS; do [ "$(readlink "$H/.claude/scripts/$f")" = "$(L)/$f" ] || exit 1; done )'
+cmd="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$H/.claude/settings.local.json")"
+paths="$(grep -oE '\$HOME/[^"\\ ]+' <<<"$cmd" | sed "s|^\$HOME|$H|")"
+check "the registered hook names two paths, both installed copies under no synced root" '( [ "$(wc -l <<<"$paths")" = 2 ] && while read -r p; do [ "${p%/*}" = "$(L)" ] && [ -f "$p" ] && ! under_synced_root "$p" "$H" || exit 1; done <<<"$paths" )'
+check "the gate takes its companions from beside itself when installed" 'grep -q "SCRIPTS=\"\$HOME/.local/lib/vault-gate\"" "$(L)/vault-gate.sh" && ! grep -v "^ *#" "$(L)/vault-gate.sh" | grep -q "\.claude/scripts/vault-"'
+echo tamper >> "$(L)/vault-gate.sh"; inenv uninstall.sh
+check "uninstall keeps a helper copy whose hash does not match, and the record" '[ $RC -eq 0 ] && grep -q tamper "$(L)/vault-gate.sh" && [ -f "$(L)/bw.sha256" ] && [ ! -e "$(L)/vault-login.sh" ]'
+inenv install.sh
+check "install replaces a tampered helper copy" '[ $RC -eq 0 ] && ! grep -q tamper "$(L)/vault-gate.sh"'
+inenv uninstall.sh
+check "uninstall removes every copy and link" '[ $RC -eq 0 ] && [ ! -e "$(L)" ] && [ -z "$(ls -A "$H/.claude/scripts")" ]'
+
+newhome dirtyhelper; echo '# local edit' >> "$T/repo/vault-gate-match.py"; inenv install.sh; g checkout -q -- vault-gate-match.py
+check "a helper that differs from HEAD: nothing installed, not even a partial copy" '[ $RC -ne 0 ] && [ ! -e "$H/.local/lib" ] && [ ! -e "$H/.claude" ]'
+
+newhome oldlinks; mkdir -p "$H/.claude/scripts"; for f in $HELPERS; do ln -s "$T/repo/$f" "$H/.claude/scripts/$f"; done; inenv uninstall.sh
+check "uninstall knows the older checkout links as ours" '[ $RC -eq 0 ] && [ -z "$(ls -A "$H/.claude/scripts")" ]'
+
+# a synced ~/.claude: its links reach other hosts, so they change only on request
+newhome shared; mkdir -p "$H/.claude/scripts"; ln -s "$T/repo/vault-gate.sh" "$H/.claude/scripts/vault-gate.sh"
+inenv install.sh VAULT_GATE_REPOINT_SHARED=
+check "synced ~/.claude: copies installed, links untouched, and it says so" '[ $RC -eq 0 ] && [ -f "$(L)/vault-gate.sh" ] && [ "$(readlink "$H/.claude/scripts/vault-gate.sh")" = "$T/repo/vault-gate.sh" ] && [ "$(ls -A "$H/.claude/scripts")" = vault-gate.sh ] && grep -q "links were NOT changed" "$T/out"'
+newhome unshared; roots '~/Projects'; inenv install.sh VAULT_GATE_REPOINT_SHARED=
+check "an unsynced ~/.claude: links point at the copies" '[ $RC -eq 0 ] && [ "$(readlink "$H/.claude/scripts/vault-gate.sh")" = "$(L)/vault-gate.sh" ]'
+
+# local bin first in PATH, not merely present: a real CLI directory ahead of it must lose
+mkdir -p "$T/realcli"; printf '#!/bin/sh\n' > "$T/realcli/bw"; chmod +x "$T/realcli/bw"
+first() { env -i HOME="$H" PATH="$1" bash --norc --noprofile -c '. "$HOME/.bashrc"; command -v bw'; }
+newhome order; echo 'keep-me' > /dev/null; : > "$H/.bashrc"; inenv install.sh
+check "a real CLI dir ahead of local bin: the block puts local bin first" '[ "$(first "$T/realcli:$H/.local/bin:/usr/bin:/bin")" = "$LINK" ]'
+printf '# mine\n%s\ncase ":$PATH:" in\n    *":$HOME/.local/bin:"*) ;;\n    *) export PATH="$HOME/.local/bin:$PATH" ;;\nesac\n# <<< vault-gate PATH <<<\nexport PATH="%s:$PATH"\n' "$BEGIN" "$T/realcli" > "$H/.bashrc"
+inenv install.sh
+check "an older block, overtaken by a later line, is moved to the end and rewritten" '[ $RC -eq 0 ] && [ "$(first "$H/.local/bin:/usr/bin:/bin")" = "$LINK" ] && [ "$(grep -c "vault-gate PATH (added" "$H/.bashrc")" = 1 ] && grep -q "^# mine\$" "$H/.bashrc"'
+sum="$(digest "$H/.bashrc")"; inenv install.sh
+check "and a further run leaves the rc file as it is" '[ "$(digest "$H/.bashrc")" = "$sum" ]'
+printf '%s\nexport KEEP=1\n' "$BEGIN" > "$H/.bashrc"; inenv install.sh
+check "a block with no end line: refused, the file untouched" '[ $RC -ne 0 ] && grep -q KEEP "$H/.bashrc"'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

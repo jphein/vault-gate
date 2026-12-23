@@ -83,9 +83,14 @@ chain_safe() {
 # <<< chain_safe
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD)" \
     || { echo "  ERROR: $REPO_ROOT is not a git checkout, so the wrapper cannot be verified: nothing installed" >&2; exit 1; }
-WANT="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:bw-wrapper.sh" | sha256sum | cut -d' ' -f1)"
-[ "$(sha "$WRAPPER_SRC")" = "$WANT" ] \
-    || { echo "  ERROR: bw-wrapper.sh differs from commit $COMMIT: nothing installed" >&2; exit 1; }
+# the hook's scripts and everything they run are installed the same way, under their own names
+HELPERS=(vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh)
+declare -A WANT
+for f in bw-wrapper.sh "${HELPERS[@]}"; do
+    WANT[$f]="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:$f" | sha256sum | cut -d' ' -f1)"
+    [ "$(sha "$REPO_ROOT/$f")" = "${WANT[$f]}" ] \
+        || { echo "  ERROR: $f differs from commit $COMMIT: nothing installed" >&2; exit 1; }
+done
 PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
 PATH_MARKER_END="# <<< vault-gate PATH <<<"
 RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
@@ -95,24 +100,46 @@ for dir in "$HOME" "$CONFIG_DIR" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN"; 
     chain_safe "$dir" || { echo "  nothing installed" >&2; exit 1; }
 done
 no_link() { [ ! -L "$1" ] || { echo "  ERROR: $1 is a symlink, and install would write it: nothing installed" >&2; exit 1; }; }
+PATH_SNIPPET="$PATH_MARKER_BEGIN
+case \"\$PATH\" in
+    \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;
+    *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;;
+esac
+$PATH_MARKER_END"
+# rc_wanted FILE: its content with the one current block at the end (an older block, or one that a later line could
+# overtake, is taken out first)
+rc_wanted() {
+    local body
+    body="$(awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1")"
+    printf '%s\n\n%s\n' "$body" "$PATH_SNIPPET"
+}
+# a wrapper name that is not ours would be what runs: refused, rather than installing beside it and reporting success
+if [ -e "$LOCAL_BIN/bw" ] || [ -L "$LOCAL_BIN/bw" ]; then
+    LINKED=""
+    [ ! -L "$LOCAL_BIN/bw" ] || LINKED="$(readlink "$LOCAL_BIN/bw")"
+    [ "$LINKED" = "$INSTALLED" ] || [ "$LINKED" = "$WRAPPER_SRC" ] || [ "$LINKED" = "$(realpath -m "$WRAPPER_SRC")" ] \
+        || { echo "  ERROR: $LOCAL_BIN/bw is not vault-gate's (${LINKED:-a file}): move it away, then run again. nothing installed" >&2; exit 1; }
+fi
 no_link "$CONFIG_FILE"
 [ -n "${VAULT_GATE_NO_HOOK:-}" ] || no_link "$SETTINGS"
 for rcfile in "${RC_FILES[@]}"; do
-    # one that already carries the block is only read
-    [ ! -f "$rcfile" ] || grep -qF "$PATH_MARKER_BEGIN" "$rcfile" || no_link "$rcfile"
+    [ -f "$rcfile" ] || continue
+    ! grep -qxF "$PATH_MARKER_BEGIN" "$rcfile" || grep -qxF "$PATH_MARKER_END" "$rcfile" \
+        || { echo "  ERROR: $rcfile has a vault-gate PATH block with no end line: fix it by hand. nothing installed" >&2; exit 1; }
+    cmp -s <(rc_wanted "$rcfile") "$rcfile" || no_link "$rcfile"   # one that needs no change is only read
 done
 # Neither the copy nor the link may sit in a folder Syncthing shares, as this host's own config lists them. No config
 # means the folders are unknown: refused, unless VAULT_GATE_SYNC_ROOTS_OK=<reason> says why that is right here.
-python3 -I - "$HOME" "$INSTALL_DIR" "$LOCAL_BIN" <<'PYEOF'
+SHARED="$(python3 -I - "$HOME" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" <<'PYEOF'
 import os, sys, xml.etree.ElementTree as E
 
-home, dirs = sys.argv[1], sys.argv[2:]
+home, scripts, dirs = sys.argv[1], sys.argv[2], sys.argv[3:]
 configs = [c for c in (home + "/.local/state/syncthing/config.xml", home + "/.config/syncthing/config.xml")
            if os.path.lexists(c)]
 if not configs:
     why = os.environ.get("VAULT_GATE_SYNC_ROOTS_OK", "").strip()
     if why:
-        print(f"  no Syncthing config: synced folders not checked ({why})")
+        print(f"  no Syncthing config: synced folders not checked ({why})", file=sys.stderr)
         sys.exit(0)
     sys.exit("  ERROR: no Syncthing config found, so the synced folders are unknown: nothing installed "
              "(VAULT_GATE_SYNC_ROOTS_OK=<reason> installs anyway)")
@@ -130,7 +157,10 @@ for config in configs:
         for d in dirs:
             if os.path.commonpath([root, os.path.realpath(d)]) == root:
                 sys.exit(f"  ERROR: {d} is inside the synced folder {root} ({config}): nothing installed")
+        if os.path.commonpath([root, os.path.realpath(scripts)]) == root:
+            print("shared")
 PYEOF
+)"
 
 # 1. Create default config if not present
 chain_safe "$CONFIG_DIR" create
@@ -146,71 +176,68 @@ else
     echo "  config exists at $CONFIG_FILE (not overwritten)"
 fi
 
-# 2. Symlink scripts
-chain_safe "$CLAUDE_SCRIPTS" create
-for script in vault-gate.sh vault-unlock.sh vault-unlock-inline.sh vault-login.sh vault-gate-match.py; do
-    target="$CLAUDE_SCRIPTS/$script"
-    src="$REPO_ROOT/$script"
-    # Replace existing symlink / file so updates propagate
-    rm -f "$target"
-    ln -s "$src" "$target"
-    echo "  ln -s $src $target"
-done
-
-# 3. Install the bw wrapper (so the cached BW_SESSION reaches the real bw): the verified copy, and ~/.local/bin/bw
-# pointing at it
+# 2. The verified copies, outside every synced tree
 chain_safe "$INSTALL_DIR" create
 chain_safe "$LOCAL_BIN" create
-tmp="$(mktemp "$INSTALL_DIR/.bw.XXXXXX")"
-rec="$(mktemp "$INSTALL_DIR/.sha.XXXXXX")"
-trap 'rm -f "${tmp:?}" "${rec:?}"' EXIT
-cp "$WRAPPER_SRC" "$tmp"
-chmod 755 "$tmp"
-[ "$(sha "$tmp")" = "$WANT" ] \
-    || { echo "  ERROR: the copy does not match commit $COMMIT: nothing installed" >&2; exit 1; }
-mv -fT "$tmp" "$INSTALLED"   # -T: a link or directory in the way is never moved into
+tmp=""; rec="$(mktemp "$INSTALL_DIR/.sha.XXXXXX")"
+trap 'rm -f ${tmp:+"$tmp"} "${rec:?}"' EXIT
+printf '# vault-gate at %s\n' "$COMMIT" > "$rec"
+# put SOURCE NAME: a checked copy, renamed into place (-T: a link or directory in the way is never moved into)
+put() {
+    tmp="$(mktemp "$INSTALL_DIR/.copy.XXXXXX")"
+    cp "$REPO_ROOT/$1" "$tmp"
+    chmod 755 "$tmp"
+    [ "$(sha "$tmp")" = "${WANT[$1]}" ] \
+        || { echo "  ERROR: the copy of $1 does not match commit $COMMIT: install incomplete" >&2; exit 1; }
+    mv -fT "$tmp" "$INSTALL_DIR/$2"
+    printf '%s  %s\n' "${WANT[$1]}" "$2" >> "$rec"
+    echo "  installed $INSTALL_DIR/$2"
+}
+for f in "${HELPERS[@]}"; do put "$f" "$f"; done
+put bw-wrapper.sh bw
 # written aside and renamed over: a link planted at the record's name is replaced, never written through
-printf '# bw-wrapper.sh at %s\n%s  bw\n' "$COMMIT" "$WANT" > "$rec"
 chmod 644 "$rec"
 mv -fT "$rec" "$INSTALL_DIR/bw.sha256"
-echo "  installed $INSTALLED (sha256 $WANT, commit $COMMIT)"
 
+# 3. ~/.claude/scripts/<name> -> the copies. A settings.json shared between hosts names these links, so when ~/.claude
+# is itself synced they reach every host: repointing them before every host has the copies would leave those hosts'
+# hook without its scripts. Then it takes VAULT_GATE_REPOINT_SHARED=1, once, after install.sh has run everywhere.
+if [ "$SHARED" = shared ] && [ -z "${VAULT_GATE_REPOINT_SHARED:-}" ]; then
+    echo "  WARNING: $CLAUDE_SCRIPTS is synced between hosts, so its links were NOT changed. A hook that names them still"
+    echo "           runs what they point to now. After install.sh has run on EVERY host that shares it, run once:"
+    echo "           VAULT_GATE_REPOINT_SHARED=1 ./install.sh"
+else
+    chain_safe "$CLAUDE_SCRIPTS" create
+    for script in "${HELPERS[@]}"; do
+        target="$CLAUDE_SCRIPTS/$script"
+        rm -f "$target"
+        ln -s "$INSTALL_DIR/$script" "$target"
+        echo "  ln -s $INSTALL_DIR/$script $target"
+    done
+fi
+
+# the wrapper name points at its copy (anything else there was refused above)
 WRAPPER_TARGET="$LOCAL_BIN/bw"
-LINKED=""
-[ ! -L "$WRAPPER_TARGET" ] || LINKED="$(readlink "$WRAPPER_TARGET")"
-if [ -e "$WRAPPER_TARGET" ] && [ ! -L "$WRAPPER_TARGET" ]; then
-    echo "  WARNING: $WRAPPER_TARGET exists and is not a symlink — leaving it alone."
-    echo "           Move or remove it, then re-run install.sh."
-elif [ "$LINKED" = "$INSTALLED" ]; then
+if [ "$(readlink "$WRAPPER_TARGET" 2>/dev/null || true)" = "$INSTALLED" ]; then
     echo "  wrapper already linked: $WRAPPER_TARGET -> $INSTALLED"
-elif [ -n "$LINKED" ] && [ "$LINKED" != "$WRAPPER_SRC" ] && [ "$LINKED" != "$(realpath -m "$WRAPPER_SRC")" ]; then
-    echo "  WARNING: $WRAPPER_TARGET is a link to $LINKED, not this checkout's wrapper — leaving it alone."
-    echo "           It does NOT run the installed copy. Remove it, then re-run install.sh."
 else
     rm -f "$WRAPPER_TARGET"
     ln -s "$INSTALLED" "$WRAPPER_TARGET"
     echo "  ln -s $INSTALLED $WRAPPER_TARGET"
 fi
 
-# 4. Ensure ~/.local/bin precedes the real bw in PATH (idempotent, marker-guarded)
-PATH_SNIPPET="$PATH_MARKER_BEGIN
-case \":\$PATH:\" in
-    *\":\$HOME/.local/bin:\"*) ;;
-    *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;;
-esac
-$PATH_MARKER_END"
-
+# 4. ~/.local/bin first in PATH (idempotent, marker-guarded)
 for rcfile in "${RC_FILES[@]}"; do
     [ -f "$rcfile" ] || continue
-    if grep -qF "$PATH_MARKER_BEGIN" "$rcfile"; then
+    if cmp -s <(rc_wanted "$rcfile") "$rcfile"; then
         echo "  PATH snippet already in $rcfile"
     else
         # a new file beside it, renamed over: the old one is never opened for writing
         new="$(mktemp "${rcfile%/*}/.vault-gate.XXXXXX")"
         cp -p -- "$rcfile" "$new"
-        printf '\n%s\n' "$PATH_SNIPPET" >> "$new"
+        rc_wanted "$rcfile" > "$new"
         mv -fT -- "$new" "$rcfile"
-        echo "  appended PATH snippet to $rcfile"
+        echo "  wrote the PATH snippet in $rcfile"
     fi
 done
 
@@ -239,8 +266,8 @@ s.setdefault("hooks", {}).setdefault("PreToolUse", [])
 # never text in quotes/heredocs/comments); only then the gate runs.
 hook_cmd = (
     "TOOL_INPUT=\"$(jq -r '.tool_input.command // \"\"' 2>/dev/null || echo '')\"; "
-    "if printf '%s' \"$TOOL_INPUT\" | python3 -I \"$HOME/.claude/scripts/vault-gate-match.py\"; then "
-    "bash \"$HOME/.claude/scripts/vault-gate.sh\"; fi"
+    "if printf '%s' \"$TOOL_INPUT\" | python3 -I \"$HOME/.local/lib/vault-gate/vault-gate-match.py\"; then "
+    "bash \"$HOME/.local/lib/vault-gate/vault-gate.sh\"; fi"
 )
 
 # Find or create the Bash matcher entry

@@ -45,10 +45,13 @@ for dir in "$HOME" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$RUNTIME_DIR";
     chain_safe "$dir" || { echo "  nothing removed" >&2; exit 1; }
 done
 
-# every script link install.sh makes, and only while it still points into this checkout
-for script in vault-gate.sh vault-unlock.sh vault-unlock-inline.sh vault-login.sh vault-gate-match.py; do
+# every script link install.sh makes (to the copy; older installs: into this checkout), and only while it is one of those
+HELPERS=(vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh)
+for script in "${HELPERS[@]}"; do
     target="$CLAUDE_SCRIPTS/$script"
-    if [ -L "$target" ] && [ "$(readlink "$target")" = "$REPO_ROOT/$script" ]; then
+    linked=""
+    [ ! -L "$target" ] || linked="$(readlink "$target")"
+    if [ -n "$linked" ] && { [ "$linked" = "$INSTALL_DIR/$script" ] || [ "$linked" = "$REPO_ROOT/$script" ]; }; then
         rm -f "$target"
         echo "  rm $target"
     elif [ -e "$target" ] || [ -L "$target" ]; then
@@ -68,17 +71,24 @@ if [ -n "$LINKED" ] && { [ "$LINKED" = "$INSTALL_DIR/bw" ] || [ "$LINKED" = "$WR
 elif [ -e "$WRAPPER_TARGET" ] || [ -L "$WRAPPER_TARGET" ]; then
     echo "  skipped $WRAPPER_TARGET (not our symlink)"
 fi
-# the copy goes only while it is what the record says was installed
-COPY="$INSTALL_DIR/bw"; RECORD="$INSTALL_DIR/bw.sha256"; recorded=""
-[ ! -f "$RECORD" ] || [ -L "$RECORD" ] || recorded="$(awk '$2 == "bw" { print $1 }' "$RECORD")"
-if [ -n "$recorded" ] && [ ! -e "$COPY" ] && [ ! -L "$COPY" ]; then
-    rm -f "$RECORD"
-    echo "  rm $RECORD"
-elif [ -n "$recorded" ] && [ -f "$COPY" ] && [ ! -L "$COPY" ] && [ "$(sha256sum < "$COPY" | cut -d' ' -f1)" = "$recorded" ]; then
-    rm -f "$COPY" "$RECORD"
-    echo "  rm $COPY $RECORD"
-elif [ -e "$COPY" ] || [ -L "$COPY" ] || [ -e "$RECORD" ] || [ -L "$RECORD" ]; then
-    echo "  skipped $COPY (it is not what the record says was installed)"
+# each copy goes only while it is what the record says was installed; the record goes when none is left
+RECORD="$INSTALL_DIR/bw.sha256"; kept=0
+if [ -f "$RECORD" ] && [ ! -L "$RECORD" ]; then
+    for name in bw "${HELPERS[@]}"; do
+        copy="$INSTALL_DIR/$name"
+        [ -e "$copy" ] || [ -L "$copy" ] || continue
+        recorded="$(awk -v n="$name" '$2 == n { print $1 }' "$RECORD")"
+        if [ -n "$recorded" ] && [ -f "$copy" ] && [ ! -L "$copy" ] && [ "$(sha256sum < "$copy" | cut -d' ' -f1)" = "$recorded" ]; then
+            rm -f "$copy"
+            echo "  rm $copy"
+        else
+            kept=1
+            echo "  skipped $copy (it is not what the record says was installed)"
+        fi
+    done
+    [ "$kept" = 1 ] || { rm -f "$RECORD"; echo "  rm $RECORD"; }
+elif [ -e "$INSTALL_DIR/bw" ] || [ -L "$RECORD" ]; then
+    echo "  skipped the copies in $INSTALL_DIR (no record of what was installed)"
 fi
 rmdir "$INSTALL_DIR" 2>/dev/null || true
 

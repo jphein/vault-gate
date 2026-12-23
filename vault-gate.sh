@@ -17,7 +17,10 @@ esac
 readonly VG_DRY_RUN
 
 BW="${VAULT_GATE_BW:-$HOME/.npm-global/bin/bw}"   # VAULT_GATE_BW: a stub for tests
-UNLOCK_SCRIPT="$HOME/.claude/scripts/vault-unlock.sh"
+# the installed copy (install.sh) uses the copies beside it, however it was reached; run from a checkout, as before
+SCRIPTS="$HOME/.claude/scripts"
+[ "$(dirname -- "$(readlink -f -- "$0")")" != "$HOME/.local/lib/vault-gate" ] || SCRIPTS="$HOME/.local/lib/vault-gate"
+UNLOCK_SCRIPT="$SCRIPTS/vault-unlock.sh"
 POLL_INTERVAL=1
 MAX_WAIT="${VAULT_GATE_MAX_WAIT:-120}"  # seconds (tests shorten it)
 # Decimal seconds only, read as base 10 (08 is 8). Anything else (1x, an expression) would be evaluated by shell
@@ -181,7 +184,7 @@ if [ "$STATUS" = "unauthenticated" ]; then
     # Logged out (a server-side logout, a changed master password, a revoked session): the same window as an unlock,
     # running vault-login.sh instead (the login asks for the master password and 2FA; JP's hands, never an agent).
     # Before 2026-11-27 this printed a copy-paste line and exited 2; the window path below is the fix (Sen, JP at katana).
-    LOGIN_SCRIPT="${VAULT_GATE_LOGIN_SCRIPT:-$HOME/.claude/scripts/vault-login.sh}"
+    LOGIN_SCRIPT="${VAULT_GATE_LOGIN_SCRIPT:-$SCRIPTS/vault-login.sh}"
     [ -f "$LOGIN_SCRIPT" ] || LOGIN_SCRIPT="$(cd "$(dirname "$0")" && pwd)/vault-login.sh"
     if [ ! -f "$LOGIN_SCRIPT" ]; then
         echo "BLOCKED: Vault not logged in and no vault-login.sh is installed (run vault-gate's install.sh)." >&2
@@ -261,7 +264,7 @@ else
         if command -v tmux >/dev/null 2>&1; then
             remote_cmd="ssh -t $(hostname) tmux attach -t vault-unlock"
         else
-            remote_cmd="ssh -t $(printf %q "$(hostname)") bash $(printf %q "$HOME/.claude/scripts/vault-unlock-inline.sh")"
+            remote_cmd="ssh -t $(printf %q "$(hostname)") bash $(printf %q "$SCRIPTS/vault-unlock-inline.sh")"
         fi
         open_cmd="systemd-run --user --collect --quiet /usr/bin/ghostty --title='Vault Unlock ($(hostname))' -e $remote_cmd"
         if [ -n "$VG_DRY_RUN" ]; then
