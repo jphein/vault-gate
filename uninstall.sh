@@ -4,7 +4,7 @@
 set -euo pipefail
 
 CLAUDE_SCRIPTS="$HOME/.claude/scripts"
-SETTINGS="$HOME/.claude/settings.local.json"
+SETTINGS="$HOME/.claude/settings.json"
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="$HOME/.local/lib/vault-gate"
 LOCAL_BIN="$HOME/.local/bin"
@@ -157,20 +157,27 @@ PYEOF
     fi
 done
 
-if [ -e "$SETTINGS" ] && ! owned "$SETTINGS"; then
-    echo "  skipped $SETTINGS (not yours)"
-elif [ -L "$SETTINGS" ]; then
-    echo "  skipped $SETTINGS (a symlink: remove the vault-gate hook by hand)"
-elif [ -f "$SETTINGS" ]; then
-    python3 -I - "$SETTINGS" <<'PYEOF'
+# The hook install.sh registered: in ~/.claude/settings.json only the exact command it writes (a shared settings.json
+# carries its own form, through its own repo: left alone; VAULT_GATE_NO_HOOK=1 leaves the file alone entirely), and in
+# ~/.claude/settings.local.json, where older installs put it, any vault-gate hook.
+HOOK_INSTALLED="$(bash "$REPO_ROOT/install.sh" --print-hook)"
+unhook() {   # unhook FILE exact|any
+    local p="$1"
+    if [ -e "$p" ] && ! owned "$p"; then echo "  skipped $p (not yours)"; return 0; fi
+    if [ -L "$p" ]; then echo "  skipped $p (a symlink: remove the vault-gate hook by hand)"; return 0; fi
+    [ -f "$p" ] || return 0
+    python3 -I - "$p" "$2" "$HOOK_INSTALLED" <<'PYEOF'
 import json, os, shutil, sys, tempfile
-p = sys.argv[1]
+p, how, exact = sys.argv[1:4]
 with open(p) as f:
     s = json.load(f)
+def ours(h):
+    c = h.get("command", "") if isinstance(h, dict) else ""
+    return c == exact if how == "exact" else "vault-gate" in c
 changed = False
 for entry in s.get("hooks", {}).get("PreToolUse", []):
     if entry.get("matcher") == "Bash":
-        new_hooks = [h for h in entry.get("hooks", []) if "vault-gate" not in h.get("command", "")]
+        new_hooks = [h for h in entry.get("hooks", []) if not ours(h)]
         if len(new_hooks) != len(entry["hooks"]):
             entry["hooks"] = new_hooks
             changed = True
@@ -182,7 +189,9 @@ if changed:
     os.replace(tmp, p)
     print(f"  removed vault-gate hook from {p}")
 PYEOF
-fi
+}
+[ -n "${VAULT_GATE_NO_HOOK:-}" ] || unhook "$SETTINGS" exact
+unhook "$HOME/.claude/settings.local.json" any
 
 # Remove the cached session token. The config is not read: whichever store it named, both are cleared.
 if command -v secret-tool >/dev/null 2>&1; then

@@ -1,4 +1,18 @@
-#!/bin/bash
+#!/bin/bash -p
+# >>> clean_start (the same text in bw-wrapper.sh, vault-gate.sh, vault-unlock.sh, vault-unlock-inline.sh and
+# vault-login.sh; tests/install.sh compares them)
+# Started as bash -p (the #! line, or the hook), this bash read no BASH_ENV or ENV file and took no shell option or
+# function from the environment. bash -p still hands those on to whatever it starts (an unlock window's bash, where the
+# master password is typed), so when any is there this script starts over without them.
+__vg_drop=()
+if [ -r "/proc/$$/environ" ]; then
+    while IFS= read -r -d '' __vg_e; do
+        case "${__vg_e%%=*}" in BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_XTRACEFD|PS4|BASH_FUNC_*) __vg_drop+=(-u "${__vg_e%%=*}") ;; esac
+    done < "/proc/$$/environ"
+fi
+if [ "${#__vg_drop[@]}" -gt 0 ]; then exec /usr/bin/env "${__vg_drop[@]}" /bin/bash -p "$0" "$@"; fi
+unset __vg_drop __vg_e
+# <<< clean_start
 # vault-gate.sh — Claude Code PreToolUse hook for vault access
 # Ensures Vaultwarden is unlocked before any bw command runs.
 # If locked, opens Ghostty for interactive unlock, waits for token.
@@ -315,7 +329,7 @@ else
         if command -v tmux >/dev/null 2>&1; then
             remote_cmd="ssh -t $(hostname) tmux attach -t vault-unlock"
         else
-            remote_cmd="ssh -t $(printf %q "$(hostname)") bash $(printf %q "$SCRIPTS/vault-unlock-inline.sh")"
+            remote_cmd="ssh -t $(printf %q "$(hostname)") /bin/bash -p $(printf %q "$SCRIPTS/vault-unlock-inline.sh")"
         fi
         open_cmd="systemd-run --user --collect --quiet /usr/bin/ghostty --title='Vault Unlock ($(hostname))' -e $remote_cmd"
         if [ -n "$VG_DRY_RUN" ]; then
@@ -325,7 +339,7 @@ else
         fi
         if command -v tmux >/dev/null 2>&1; then
             tmux kill-session -t vault-unlock 2>/dev/null || true
-            tmux new-session -d -s vault-unlock "bash '$UNLOCK_SCRIPT'"
+            tmux new-session -d -s vault-unlock "/bin/bash -p '$UNLOCK_SCRIPT'"
         fi
         if ! "$SSH" -o BatchMode=yes -o ConnectTimeout=6 "$desk" "$open_cmd" >/dev/null 2>&1; then
             rm -rf "$LOCK"
@@ -373,9 +387,9 @@ else
         [ -d "$LOCK" ] && rm -rf "$LOCK"   # under the flock, and the freshness check above passed: stale
         mkdir "$LOCK" 2>/dev/null && printf '%s' "this desktop" > "$LOCK/desk" && printf 'local' > "$LOCK/card"
         if [ -x /usr/bin/ghostty ]; then
-            /usr/bin/ghostty --title="Vault Unlock" -e bash "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
+            /usr/bin/ghostty --title="Vault Unlock" -e /bin/bash -p "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
         elif command -v gnome-terminal >/dev/null 2>&1; then
-            gnome-terminal -- bash "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
+            gnome-terminal -- /bin/bash -p "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
         else
             echo "BLOCKED: No terminal (ghostty/gnome-terminal) found." >&2
             exit 2
