@@ -8,7 +8,8 @@
 #   up and every subsequent `bw` call still reports "Vault is locked".
 #
 # Install location:
-#   ~/.local/bin/bw  (PATH-prepended ahead of ~/.npm-global/bin/bw)
+#   ~/.local/lib/vault-gate/bw, a sha256-checked copy made by install.sh (never a link into the checkout);
+#   ~/.local/bin/bw (PATH-prepended ahead of ~/.npm-global/bin/bw) points at it. After a change here, run install.sh.
 
 set -e
 

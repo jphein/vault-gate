@@ -767,4 +767,8 @@ out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x VAULT_
 bash "$R/tests/unlock-inline.sh" > "$T/unlock-inline.out" 2>&1 && ok "unlock-inline: $(grep -c '^ok:' "$T/unlock-inline.out") cases ALL PASS (tests/unlock-inline.sh)" \
   || { bad "unlock-inline: $(grep -c '^FAIL' "$T/unlock-inline.out") failing (tests/unlock-inline.sh)"; grep '^FAIL' "$T/unlock-inline.out" | head -5; }
 
+# install.sh / uninstall.sh: its own file (temp HOME and checkout; executes neither the CLI nor the wrapper)
+bash "$R/tests/install.sh" > "$T/install.out" 2>&1 && ok "install: $(grep -c '^ok:' "$T/install.out") cases ALL PASS (tests/install.sh)" \
+  || { bad "install: tests/install.sh fails"; grep '^FAIL' "$T/install.out" | head -5; }
+
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

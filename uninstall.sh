@@ -16,14 +16,23 @@ for script in vault-gate.sh vault-unlock.sh; do
     fi
 done
 
-# Remove bw wrapper symlink only if it points at our script
+# Remove the bw wrapper symlink only if it points at our installed copy (or, from an older install, at the checkout),
+# then the copy and its recorded sha256
 WRAPPER_TARGET="$HOME/.local/bin/bw"
 WRAPPER_SRC="$REPO_ROOT/bw-wrapper.sh"
-if [ -L "$WRAPPER_TARGET" ] && [ "$(readlink "$WRAPPER_TARGET")" = "$WRAPPER_SRC" ]; then
+INSTALL_DIR="$HOME/.local/lib/vault-gate"
+LINKED=""
+[ ! -L "$WRAPPER_TARGET" ] || LINKED="$(readlink "$WRAPPER_TARGET")"
+if [ "$LINKED" = "$INSTALL_DIR/bw" ] || [ "$LINKED" = "$WRAPPER_SRC" ]; then
     rm -f "$WRAPPER_TARGET"
     echo "  rm $WRAPPER_TARGET"
 elif [ -e "$WRAPPER_TARGET" ]; then
     echo "  skipped $WRAPPER_TARGET (not our symlink)"
+fi
+if [ -e "$INSTALL_DIR/bw" ] || [ -e "$INSTALL_DIR/bw.sha256" ]; then
+    rm -f "$INSTALL_DIR/bw" "$INSTALL_DIR/bw.sha256"
+    rmdir "$INSTALL_DIR" 2>/dev/null || true
+    echo "  rm $INSTALL_DIR/bw"
 fi
 
 # Remove PATH snippet from rc files (marker-guarded)

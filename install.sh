@@ -45,6 +45,21 @@ fi
 
 echo ">>> Installing vault-gate from ${REPO_ROOT}..."
 
+# 0. The wrapper is what every vault call on this host runs, so it is installed as a copy of the COMMITTED file,
+# outside every synced tree (a link into a synced checkout lets any synced host change it). Checked before anything
+# is written: .git does not sync, so a working file that differs from HEAD is refused.
+INSTALL_DIR="$HOME/.local/lib/vault-gate"
+INSTALLED="$INSTALL_DIR/bw"
+WRAPPER_SRC="$REPO_ROOT/bw-wrapper.sh"
+sha() { sha256sum < "$1" | cut -d' ' -f1; }
+COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD)" \
+    || { echo "  ERROR: $REPO_ROOT is not a git checkout, so the wrapper cannot be verified: nothing installed" >&2; exit 1; }
+WANT="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:bw-wrapper.sh" | sha256sum | cut -d' ' -f1)"
+[ "$(sha "$WRAPPER_SRC")" = "$WANT" ] \
+    || { echo "  ERROR: bw-wrapper.sh differs from commit $COMMIT: nothing installed" >&2; exit 1; }
+[ "$(realpath -m "$INSTALL_DIR")" = "$(realpath -m "$HOME")/.local/lib/vault-gate" ] \
+    || { echo "  ERROR: $INSTALL_DIR leads somewhere else through a link: nothing installed" >&2; exit 1; }
+
 # 1. Create default config if not present
 mkdir -p "$CONFIG_DIR"
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -70,20 +85,32 @@ for script in vault-gate.sh vault-unlock.sh vault-unlock-inline.sh vault-login.s
     echo "  ln -s $src $target"
 done
 
-# 3. Install bw wrapper to ~/.local/bin/bw so cached BW_SESSION reaches the real bw
+# 3. Install the bw wrapper (so the cached BW_SESSION reaches the real bw): the verified copy, and ~/.local/bin/bw
+# pointing at it
+mkdir -p "$INSTALL_DIR"
+chmod 755 "$INSTALL_DIR"
+tmp="$(mktemp "$INSTALL_DIR/.bw.XXXXXX")"
+trap 'rm -f "${tmp:?}"' EXIT
+cp "$WRAPPER_SRC" "$tmp"
+chmod 755 "$tmp"
+[ "$(sha "$tmp")" = "$WANT" ] \
+    || { echo "  ERROR: the copy does not match commit $COMMIT: nothing installed" >&2; exit 1; }
+mv -fT "$tmp" "$INSTALLED"   # -T: a link or directory in the way is never moved into
+printf '# bw-wrapper.sh at %s\n%s  bw\n' "$COMMIT" "$WANT" > "$INSTALL_DIR/bw.sha256"
+echo "  installed $INSTALLED (sha256 $WANT, commit $COMMIT)"
+
 LOCAL_BIN="$HOME/.local/bin"
 mkdir -p "$LOCAL_BIN"
 WRAPPER_TARGET="$LOCAL_BIN/bw"
-WRAPPER_SRC="$REPO_ROOT/bw-wrapper.sh"
 if [ -e "$WRAPPER_TARGET" ] && [ ! -L "$WRAPPER_TARGET" ]; then
     echo "  WARNING: $WRAPPER_TARGET exists and is not a symlink — leaving it alone."
     echo "           Move or remove it, then re-run install.sh."
-elif [ -L "$WRAPPER_TARGET" ] && [ "$(readlink "$WRAPPER_TARGET")" = "$WRAPPER_SRC" ]; then
-    echo "  wrapper already linked: $WRAPPER_TARGET -> $WRAPPER_SRC"
+elif [ -L "$WRAPPER_TARGET" ] && [ "$(readlink "$WRAPPER_TARGET")" = "$INSTALLED" ]; then
+    echo "  wrapper already linked: $WRAPPER_TARGET -> $INSTALLED"
 else
     rm -f "$WRAPPER_TARGET"
-    ln -s "$WRAPPER_SRC" "$WRAPPER_TARGET"
-    echo "  ln -s $WRAPPER_SRC $WRAPPER_TARGET"
+    ln -s "$INSTALLED" "$WRAPPER_TARGET"
+    echo "  ln -s $INSTALLED $WRAPPER_TARGET"
 fi
 
 # 4. Ensure ~/.local/bin precedes the real bw in PATH (idempotent, marker-guarded)
