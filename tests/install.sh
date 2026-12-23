@@ -43,6 +43,8 @@ fleet() {
     done
     g cat-file blob HEAD:bw-wrapper.sh > "$T/hosts/$h/.local/lib/vault-gate/bw"
     chmod 755 "$T/hosts/$h/.local/lib/vault-gate/"*   # as install.sh leaves them
+    mkdir -p "$T/hosts/$h/.local/state/syncthing"   # each host's own Syncthing roots: ~/Projects only
+    echo '<configuration><folder path="~/Projects"/></configuration>' > "$T/hosts/$h/.local/state/syncthing/config.xml"
   done
 }
 # inenv SCRIPT [VAR=value ...]
@@ -614,4 +616,42 @@ printf 'export PATH="%s:$PATH"\n' "$T/realcli" >> "$H/.bash_profile"; inenv_chec
 check "--check: a .bash_profile whose block was overtaken is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bash_profile" "$T/out"'
 inenv uninstall.sh
 check "uninstall takes the blocks out of .bash_profile too" '[ $RC -eq 0 ] && ! grep -qF "$BEGIN" "$H/.bash_profile" && grep -q realcli "$H/.bash_profile"'
+
+# --- #36 r2 #1: each host's copies are outside that host's own synced folders, or the repoint is refused ---------------
+ready hostsynced; echo '<configuration><folder path="~/.local"/></configuration>' > "$T/hosts/katana/.local/state/syncthing/config.xml"; flip
+check "repoint with another host's copies in its synced folder: refused and named" '[ $RC -ne 0 ] && grep -q "katana: .*inside the synced folder" "$T/out" && pointing_old'
+ready hostnoroots; rm "$T/hosts/serialhub/.local/state/syncthing/config.xml"; flip
+check "repoint with a host whose synced folders cannot be known: refused and named" '[ $RC -ne 0 ] && grep -q "serialhub: .*synced folders are unknown" "$T/out" && pointing_old'
+ready hostbadroots; echo '<configuration><folder' > "$T/hosts/katana/.local/state/syncthing/config.xml"; flip
+check "repoint with a host whose Syncthing config cannot be read: refused and named" '[ $RC -ne 0 ] && grep -q "katana: .*cannot read" "$T/out" && pointing_old'
+
+# --- #36 r2 #2: code a file sources or evals ahead of a return is not verified, so it is unsupported too ---------------
+printf 'export PATH="%s:$PATH"\n' "$T/realcli" > "$T/envfile"
+newhome srcret; printf '. "%s"\n[ -z "$PS1" ] && return\n' "$T/envfile" > "$H/.bashrc"; cp "$H/.bashrc" "$T/srcret.before"; inenv install.sh
+check "install: a sourced file ahead of an early return: refused as unsupported, nothing written" '[ $RC -ne 0 ] && grep -q "unsupported" "$T/out" && untouched && cmp -s "$H/.bashrc" "$T/srcret.before"'
+newhome evalret; printf 'eval "$(cat %s)"\nreturn\n' "$T/envfile" > "$H/.bashrc"; inenv install.sh
+check "install: an eval ahead of a return: refused as unsupported" '[ $RC -ne 0 ] && grep -q "unsupported" "$T/out" && untouched'
+rcclean chksrcret; printf 'source "%s"\n[ -z "$PS1" ] && return\n' "$T/envfile" >> "$H/.bashrc"; inenv_check
+check "--check: a sourced file ahead of a return is reported unsupported" '[ $RC -eq 1 ] && grep -q "^UNSUPPORTED $H/.bashrc" "$T/out"'
+newhome srcafter; printf 'case $- in\n    *i*) ;;\n      *) return;;\nesac\n. "%s"\n' "$T/envfile" > "$H/.bashrc"; hooked
+check "a file sourced after the early return (the Ubuntu shape) is supported, and local bin stays first" '[ $RC -eq 0 ] && [ "$(first "$T/realcli:$H/.local/bin:/usr/bin:/bin")" = "$LINK" ]'
+
+# --- #36 r2 #3: the unlock and login helpers check every directory from / down to the runtime dir before any write ----
+mkdir -m 775 "$T/gwparent"; mkdir -m 700 "$T/gwparent/run"; unlock "$T/gwparent/run"
+check "unlock: a private runtime dir under a group-writable parent: refused before the CLI runs, nothing written" '[ $RC -ne 0 ] && [ ! -e "$T/unlock.calls" ] && [ -z "$(ls -A "$T/gwparent/run")" ]'
+mkdir -p "$T/realparent"; mkdir -m 700 "$T/realparent/run"; ln -s "$T/realparent" "$T/linkparent"; unlock "$T/linkparent/run"
+check "unlock: a runtime dir reached through a linked ancestor: refused, nothing written" '[ $RC -ne 0 ] && [ ! -e "$T/unlock.calls" ] && [ -z "$(ls -A "$T/realparent/run")" ]'
+printf 'VAULT_EMAIL=user@example.org\nVAULT_SERVER=https://vault.example.org\nSTORAGE=file\n' > "$UH/.config/vault-gate/config"
+rm -f "$T/unlock.calls"; ( umask 022; env -i HOME="$UH" XDG_RUNTIME_DIR="$T/gwparent/run" PATH="$T/bin:/usr/bin:/bin" bash "$R/vault-login.sh" </dev/null > "$T/out" 2>&1 ); RC=$?
+check "login: a private runtime dir under a group-writable parent: refused before the CLI runs, nothing written" '[ $RC -ne 0 ] && [ ! -e "$T/unlock.calls" ] && [ -z "$(ls -A "$T/gwparent/run")" ]'
+rblock() { sed -n '/^# >>> runtime_safe/,/^# <<< runtime_safe/p' "$R/$1"; }
+check "vault-unlock.sh and vault-login.sh carry the same runtime check" '[ -n "$(rblock vault-unlock.sh)" ] && [ "$(rblock vault-unlock.sh)" = "$(rblock vault-login.sh)" ]'
+
+# --- #36 r2 #4: a hook may name only a verified hook helper in the install directory ----------------------------------
+clean chkevil; cp "$(L)/vault-gate.sh" "$(L)/evil.sh"; addhook "bash $(L)/evil.sh # vault-gate"; inenv_check
+check "--check: a hook naming vault-gate/evil.sh (a file no check covers) is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*vault-gate/evil.sh" "$T/out"'
+clean chkhookbw; addhook "bash $(L)/bw # vault-gate"; inenv_check
+check "--check: a hook naming the wrapper copy, which is no hook helper, is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*vault-gate/bw," "$T/out"'
+clean chkhooktamper; echo '# changed' >> "$(L)/vault-gate.sh"; inenv_check
+check "--check: a hook naming a helper copy that fails its hash check is not reported ok" '[ $RC -eq 1 ] && ! grep -q "^ok    hook in .*vault-gate/vault-gate.sh" "$T/out" && grep -q "^DRIFT hook in .*vault-gate/vault-gate.sh" "$T/out"'
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

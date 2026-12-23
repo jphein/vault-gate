@@ -153,12 +153,15 @@ NAMES=(bw "${HELPERS[@]}")
 source_of() { if [ "$1" = bw ]; then echo bw-wrapper.sh; else echo "$1"; fi; }
 head_sha() { git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:$(source_of "$1")" | sha256sum | cut -d' ' -f1; }
 # "<sha|missing> <name>" per installed copy of the host it runs on: reads and hashes, runs none of them. The install
-# directory gets the same chain check from / as here (chain_safe's own text, sent along): on a failure an "unsafe <why>"
-# line and every copy reported missing. A copy counts only as a regular file, not a link, root's or the user's, with
-# its owner's read and exec bits and no group or world write.
-HOST_REPORT="$(declare -f chain_safe)"'
+# directory gets the same checks there as here, their own text sent along: chain_safe from /, and sync_scan against
+# THAT host's Syncthing folders (no readable config there: refused, as here). A failure prints "unsafe <why>" and every
+# copy is reported missing. A copy counts only as a regular file, not a link, root's or the user's, with its owner's
+# read and exec bits and no group or world write.
+HOST_REPORT="$(declare -f chain_safe)
+$(declare -f sync_scan)"'
 d="$HOME/.local/lib/vault-gate"; u=$(id -u); safe=1
-if ! why="$(chain_safe "$d" 2>&1)"; then safe=0; echo "unsafe $(tr "\n" " " <<<"$why")"; fi
+if ! why="$(chain_safe "$d" 2>&1)"; then safe=0; echo "unsafe $(tr "\n" " " <<<"$why")"
+elif ! why="$(sync_scan "$d" "$d" 2>&1 >/dev/null)"; then safe=0; echo "unsafe $(tr "\n" " " <<<"$why")"; fi
 for n in bw vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh; do
     o=$(stat -c %u "$d/$n" 2>/dev/null); m=$(stat -c %a "$d/$n" 2>/dev/null)
     if [ "$safe" = 1 ] && [ -f "$d/$n" ] && [ ! -L "$d/$n" ] && { [ "$o" = 0 ] || [ "$o" = "$u" ]; } \
@@ -225,17 +228,19 @@ rc_wanted() {
     if [ -z "$body" ]; then printf '%s\n' "$PATH_SNIPPET"; else printf '%s\n\n%s\n\n%s\n' "$PATH_SNIPPET" "$body" "$PATH_SNIPPET"; fi
 }
 rc_current() { [ -f "$1" ] && cmp -s <(rc_wanted "$1") "$1"; }
-# rc_unsupported FILE: prints why and returns 0 when the blocks cannot keep ~/.local/bin first: a line of the file's
-# own that changes PATH, ahead of a 'return' (a shell that returns there skips the last block). An 'exit' ends the
-# shell, so it is no hole. Deliberately broad: a 'return' inside a function after a PATH line also counts.
+# rc_unsupported FILE: prints why and returns 0 when the blocks cannot keep ~/.local/bin first: ahead of a 'return' (a
+# shell that returns there skips the last block), a line of the file's own that changes PATH, or that runs code this
+# check cannot read (source, '.', eval: a sourced env file prepends its own directory). An 'exit' ends the shell, so it
+# is no hole. Deliberately broad: a 'return' inside a function after such a line also counts.
 rc_unsupported() {
     [ -f "$1" ] || return 1
     awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" -v f="$1" '
         $0 == b { skip = 1 } skip { if ($0 == e) skip = 0; next }
         /^[[:space:]]*#/ { next }
-        !p && /(^|[^A-Za-z0-9_])PATH[+]?=/ { p = FNR }
+        !p && /(^|[^A-Za-z0-9_])PATH[+]?=/ { p = FNR; what = "changes PATH" }
+        !p && /(^|[;&|({]|then|do|else)[[:space:]]*(source|[.]|eval)[[:space:]]+[^[:space:]]/ { p = FNR; what = "runs code from elsewhere (source, ., eval)" }
         p && /(^|[;&|({)[:space:]])return([;)&|[:space:]]|$)/ {
-            printf "%s: line %d returns after line %d changes PATH, so a shell that returns there may not have ~/.local/bin first (unsupported: move the PATH change below the return)\n", f, FNR, p
+            printf "%s: line %d returns after line %d %s, so a shell that returns there may not have ~/.local/bin first (unsupported: move that line below the return)\n", f, FNR, p, what
             found = 1; exit }
         END { exit !found }' "$1"
 }
@@ -251,12 +256,13 @@ if [ "$MODE" = check ]; then
         || { wrong "$1 has mode ${m:-unknown} (needs $2 for its owner and no group or world write)"; return 1; }; }
     if chain_safe "$INSTALL_DIR"; then good "$INSTALL_DIR: no link or foreign-writable directory on the way"
     else wrong "$INSTALL_DIR: see the error above"; fi
+    declare -A VERIFIED=()   # the copies that passed hash, owner and mode: the only ones a hook may name
     for n in "${NAMES[@]}" "${TIMED[@]}"; do
         f="$INSTALL_DIR/$n"; want="$(head_sha "$n")"
         if [ -L "$f" ]; then wrong "$f is a link"
         elif [ ! -f "$f" ]; then wrong "$f is missing"
         elif [ "$(sha "$f")" != "$want" ]; then wrong "$f differs from HEAD $(source_of "$n") ($(sha "$f"))"
-        elif bits "$f" 500; then good "$f $want"; fi
+        elif bits "$f" 500; then good "$f $want"; VERIFIED[$n]=1; fi
     done
     [ ! -d "$INSTALL_DIR" ] || bits "$INSTALL_DIR" 500 || true
     [ ! -e "$INSTALL_DIR/bw.sha256" ] || bits "$INSTALL_DIR/bw.sha256" 400 || true
@@ -347,7 +353,8 @@ PYEOF
         [ -n "$from" ] || continue
         n="${t##*/}"
         if [ "$from" = unreadable ]; then wrong "hook: $t cannot be read"
-        elif [ "$t" = "$INSTALL_DIR/$n" ] && [ -f "$t" ] && [ ! -L "$t" ]; then good "hook in $from names $t"
+        elif [ "$t" = "$INSTALL_DIR/$n" ] && [[ " ${HELPERS[*]} " == *" $n "* ]] && [ "${VERIFIED[$n]:-}" = 1 ]; then good "hook in $from names $t"
+        elif [ "$t" = "$INSTALL_DIR/$n" ]; then wrong "hook in $from names $t, which is not a verified hook helper copy"
         elif [ "$t" = "$CLAUDE_SCRIPTS/$n" ] && [ -L "$t" ] && [[ " ${HELPERS[*]} " == *" $n "* ]]; then good "hook in $from names the link $t (judged above)"
         else wrong "hook in $from names $t, which is not an installed path"; fi
     done <<<"$(sort -u <<<"$named")"

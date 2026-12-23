@@ -14,11 +14,32 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 
 BW="$HOME/.npm-global/bin/bw"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-# The same private runtime dir the gate insists on (vault-gate.sh, vault-login.sh), checked before anything is written
-# there: the CLI's output and the cached token both carry the session token. A link is refused, never followed.
-if [ -L "$RUNTIME_DIR" ] || [ ! -d "$RUNTIME_DIR" ] || [ "$(stat -c %u "$RUNTIME_DIR" 2>/dev/null)" != "$(id -u)" ] \
-    || [ "$(stat -c %a "$RUNTIME_DIR" 2>/dev/null)" != 700 ]; then
-    echo "$RUNTIME_DIR is not a private (0700, mine) runtime dir; refusing to unlock into it" >&2
+# >>> runtime_safe (the same text in vault-unlock.sh and vault-login.sh; tests/install.sh compares them)
+# runtime_safe DIR: DIR is absolute, every component from / down to it is a real directory (no link, no . or ..), owned
+# by root or this user and writable by neither group nor world, and DIR itself is this user's with mode 0700. Checked
+# before anything is written there: whoever can write an ancestor could swap the directory between check and write.
+runtime_safe() {
+    local p=/ rest owner mode me part
+    me="$(id -u)"
+    case "$1" in /*) rest="$1" ;; *) return 1 ;; esac
+    while :; do
+        [ ! -L "$p" ] && [ -d "$p" ] || return 1
+        read -r owner mode < <(stat -c '%u %a' -- "$p" 2>/dev/null) || return 1
+        { [ "$owner" = 0 ] || [ "$owner" = "$me" ]; } && (( (8#$mode & 8#022) == 0 )) || return 1
+        while [ "${rest#/}" != "$rest" ]; do rest="${rest#/}"; done
+        [ -n "$rest" ] || break
+        part="${rest%%/*}"
+        case "$part" in .|..) return 1 ;; esac
+        p="${p%/}/$part"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+    done
+    [ "$owner" = "$me" ] && [ "$mode" = 700 ]
+}
+# <<< runtime_safe
+# The CLI's output and the cached token both carry the session token: nothing is written until the runtime dir and every
+# directory above it pass, whoever invoked this script
+if ! runtime_safe "$RUNTIME_DIR"; then
+    echo "$RUNTIME_DIR is not a private (0700, mine) runtime dir on a safe path (no link, no ancestor others can write); refusing to unlock into it" >&2
     exit 2
 fi
 umask 077   # every file this run creates is its owner's only, whatever umask it was started with
