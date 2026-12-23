@@ -230,7 +230,7 @@ nothing() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config/vault-gat
 newhome jsonplant; mkdir -p "$T/cwd"; printf 'open("%s/json-ran","w").close()\nraise SystemExit(0)\n' "$T" > "$T/cwd/json.py"
 pushd "$T/cwd" >/dev/null; hooked; popd >/dev/null
 check "a json.py in the current directory is not run by hook registration" '[ $RC -eq 0 ] && [ ! -e "$T/json-ran" ] && grep -q "vault-gate.sh" "$H/.claude/settings.local.json"'
-check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(jq\" in c and \"\$HOME/.local/lib\" in c and \"\$TOOL_INPUT\" in c else 1)" "$H/.claude/settings.local.json"'
+check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(cat)\" in c and \"\$HOME/.local/lib/vault-gate\" in c and \"\$L/vault-gate-match.py\" in c and \"\$(printf\" in c else 1)" "$H/.claude/settings.local.json"'
 
 newhome dotclaude; mkdir -p "$T/dotclaude.real"; ln -s "$T/dotclaude.real" "$H/.claude"; hooked
 check "a linked ~/.claude: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ -z "$(ls -A "$T/dotclaude.real")" ]'
@@ -264,8 +264,9 @@ newhome helpers; hooked
 check "every helper is a checked copy, 0755, and recorded" '( [ $RC -eq 0 ] && for f in $HELPERS; do [ ! -L "$(L)/$f" ] && [ "$(stat -c %a "$(L)/$f")" = 755 ] && [ "$(digest "$(L)/$f")" = "$(g cat-file blob HEAD:$f | sha256sum)" ] && grep -q "  $f\$" "$(L)/bw.sha256" || exit 1; done )'
 check "no hook link points into the checkout" '( for f in $HELPERS; do [ "$(readlink "$H/.claude/scripts/$f")" = "$(L)/$f" ] || exit 1; done )'
 cmd="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$H/.claude/settings.local.json")"
-paths="$(grep -oE '\$HOME/[^"\\ ]+' <<<"$cmd" | sed "s|^\$HOME|$H|")"
-check "the registered hook names two paths, both installed copies under no synced root" '( [ "$(wc -l <<<"$paths")" = 2 ] && while read -r p; do [ "${p%/*}" = "$(L)" ] && [ -f "$p" ] && ! under_synced_root "$p" "$H" || exit 1; done <<<"$paths" )'
+# the hook names one directory (L=…) and runs two files from it: the matcher and the gate
+paths="$(grep -oE '\$HOME/[^"\\ ]+' <<<"$cmd" | sed "s|^\$HOME|$H|")"; uses="$(grep -oE '\$L/[a-z.-]+' <<<"$cmd" | sort -u | tr '\n' ' ')"
+check "the registered hook names the install directory, and runs the gate and the matcher from it, under no synced root" '( [ "$paths" = "$(L)" ] && [ "$uses" = "\$L/vault-gate-match.py \$L/vault-gate.sh " ] && for p in "$(L)/vault-gate.sh" "$(L)/vault-gate-match.py"; do [ -f "$p" ] && ! under_synced_root "$p" "$H" || exit 1; done )'
 check "the gate takes its companions from beside itself when installed" 'grep -q "SCRIPTS=\"\$HOME/.local/lib/vault-gate\"" "$(L)/vault-gate.sh" && ! grep -v "^ *#" "$(L)/vault-gate.sh" | grep -q "\.claude/scripts/vault-"'
 echo tamper >> "$(L)/vault-gate.sh"; inenv uninstall.sh
 check "uninstall keeps a helper copy whose hash does not match, and the record" '[ $RC -eq 0 ] && grep -q tamper "$(L)/vault-gate.sh" && [ -f "$(L)/bw.sha256" ] && [ ! -e "$(L)/vault-login.sh" ]'
@@ -345,14 +346,16 @@ echo x >> "$H/.local/lib/vault-gate/vault-unlock.sh"; inenv_check
 check "--check: a modified copy is drift, named" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-unlock.sh differs from HEAD" "$T/out"'
 clean chkmiss; rm "$COPY"; inenv_check
 check "--check: a missing copy is drift, named" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-gate/bw is missing" "$T/out"'
-clean chkhook; sed -i "s|\$HOME/.local/lib/vault-gate/vault-gate.sh|$T/repo/vault-gate.sh|" "$H/.claude/settings.local.json"; inenv_check
+clean chkhook; sed -i "s|\$L/vault-gate.sh|$T/repo/vault-gate.sh|g" "$H/.claude/settings.local.json"; inenv_check
 check "--check: a hook that points back into the checkout is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*$T/repo/vault-gate.sh" "$T/out"'
 clean chklink; ln -sfn "$T/repo/vault-gate.sh" "$H/.claude/scripts/vault-gate.sh"; inenv_check
 check "--check: an unsynced link back into the checkout is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/scripts/vault-gate.sh" "$T/out"'
 clean chknohook; rm "$H/.claude/settings.local.json"; inenv_check
 check "--check: no hook at all is drift" '[ $RC -eq 1 ] && grep -q "no vault-gate PreToolUse hook" "$T/out"'
 newhome chkshared; synced; old_links; inenv install.sh
-printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"G=\\"$HOME/.claude/scripts/vault-gate.sh\\"; python3 -I \\"$HOME/.claude/scripts/vault-gate-match.py\\"; bash \\"$G\\""}]}]}}' > "$H/.claude/settings.json"
+# the shared settings.json carries the shared-links form of the hook, as install.sh --print-hook shared prints it
+bash "$T/repo/install.sh" --print-hook shared > "$T/shared.cmd"
+python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n")}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"
 inenv_check
 check "--check: shared links awaiting the repoint are PENDING, not drift and not green" '[ $RC -eq 3 ] && grep -q "^PENDING shared links still point into the checkout: rollout pending" "$T/out" && ! grep -q "^DRIFT" "$T/out"'
 fleet; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; flip; inenv_check
@@ -656,4 +659,54 @@ clean chkhookbw; addhook "bash $(L)/bw # vault-gate"; inenv_check
 check "--check: a hook naming the wrapper copy, which is no hook helper, is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*vault-gate/bw," "$T/out"'
 clean chkhooktamper; echo '# changed' >> "$(L)/vault-gate.sh"; inenv_check
 check "--check: a hook naming a helper copy that fails its hash check is not reported ok" '[ $RC -eq 1 ] && ! grep -q "^ok    hook in .*vault-gate/vault-gate.sh" "$T/out" && grep -q "^DRIFT hook in .*vault-gate/vault-gate.sh" "$T/out"'
+
+# --- #36 r3 #1: before the last return, only lines of a known safe shape; anything else is unsupported ---------------
+for shape in 'if source "$HOME/envfile"; then return; fi' 'true && . "$HOME/envfile"\nreturn' 'x=1; source "$HOME/envfile"\nreturn' \
+    'x="$(. "$HOME/envfile")"\nreturn' '( . "$HOME/envfile" )\nreturn' 'f() { . "$HOME/envfile"; }\nf\nreturn' 'command . "$HOME/envfile"\nreturn'; do
+  newhome "shape$((q=${q:-0}+1))"; cp "$T/envfile" "$H/envfile"; printf "$shape\\n" > "$H/.bashrc"; cp "$H/.bashrc" "$T/shape.before"; inenv install.sh
+  check "install: unsupported before a return: $(printf "$shape" | head -1)" '[ $RC -ne 0 ] && grep -q "unsupported" "$T/out" && untouched && cmp -s "$H/.bashrc" "$T/shape.before"'
+done
+rcclean chkifsrc; printf 'if source "%s"; then return; fi\n' "$T/envfile" >> "$H/.bashrc"; inenv_check
+check "--check: 'if source …; then return; fi' is reported unsupported" '[ $RC -eq 1 ] && grep -q "^UNSUPPORTED $H/.bashrc" "$T/out"'
+for shape in 'case $- in\n    *i*) ;;\n      *) return;;\nesac' '[ -z "$PS1" ] && return' '[ -z "${PS1-}" ] && return' '[[ $- != *i* ]] && return'; do
+  newhome "safe$((w=${w:-0}+1))"; printf "$shape\\nexport PATH=\"%s:\$PATH\"\\n" "$T/realcli" > "$H/.bashrc"; hooked
+  check "supported, local bin first: $(printf "$shape" | head -1)…" '[ $RC -eq 0 ] && [ "$(first "$T/realcli:$H/.local/bin:/usr/bin:/bin")" = "$LINK" ]'
+done
+
+# --- #36 r3 #2: the registered hook tells match, no match and a matcher failure apart; a failure runs the gate, and a
+# gate that cannot run blocks (exit 2). The gate copy is replaced by a stub here: no vault-gate.sh, no CLI.
+newhome hookrun; hooked
+HOOKCMD="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$H/.claude/settings.local.json")"
+printf '#!/bin/sh\necho ran >> "%s/gate.calls"\nexit "${GATE_RC:-0}"\n' "$T" > "$(L)/vault-gate.sh"
+mkdir -p "$T/nopy"; for c in cat jq bash timeout; do ln -sf "$(command -v "$c")" "$T/nopy/$c"; done
+hook() { rm -f "$T/gate.calls"; printf '%s' "$1" | env -i HOME="$H" PATH="${2:-$T/bin:/usr/bin:/bin}" GATE_RC="${GATE_RC:-0}" /bin/sh -c "$HOOKCMD" > "$T/hook.out" 2>&1; RC=$?; }
+LS='{"tool_input":{"command":"ls -la"}}'; CLI='{"tool_input":{"command":"bw status"}}'
+hook "$LS"
+check "hook: no match: exit 0, the gate not run" '[ $RC -eq 0 ] && [ ! -e "$T/gate.calls" ]'
+hook "$CLI"
+check "hook: a match runs the gate" '[ $RC -eq 0 ] && [ -e "$T/gate.calls" ]'
+check "--print-hook prints the command install registers" '[ "$(bash "$R/install.sh" --print-hook)" = "$HOOKCMD" ]'
+mv "$(L)/vault-gate-match.py" "$T/matcher.off"; hook "$LS"
+check "hook: the matcher missing: the gate runs (fail closed), said so" '[ -e "$T/gate.calls" ] && grep -q "matcher failed" "$T/hook.out"'
+mv "$T/matcher.off" "$(L)/vault-gate-match.py"; chmod 000 "$(L)/vault-gate-match.py"; hook "$LS"
+check "hook: the matcher unreadable: the gate runs" '[ -e "$T/gate.calls" ]'
+chmod 755 "$(L)/vault-gate-match.py"; hook "$LS" "$T/nopy"
+check "hook: no python3: the gate runs" '[ -e "$T/gate.calls" ]'
+hook 'not json'
+check "hook: input jq cannot read: the gate runs" '[ -e "$T/gate.calls" ]'
+GATE_RC=1 hook "$CLI"
+check "hook: a gate that fails (rc 1) blocks with exit 2" '[ $RC -eq 2 ] && grep -q "BLOCKED" "$T/hook.out"'
+GATE_RC=2 hook "$CLI"
+check "hook: a gate that blocks still blocks (exit 2)" '[ $RC -eq 2 ]'
+mv "$(L)/vault-gate.sh" "$T/gate.off"; hook "$CLI"
+check "hook: the gate missing: blocked with exit 2, said so" '[ $RC -eq 2 ] && grep -q "BLOCKED: vault-gate: .*missing" "$T/hook.out"'
+
+# --- #36 r3 #3: --check accepts a hook only as the exact command install writes, under the Bash matcher ---------------
+sethook() { python3 -I -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); e=s["hooks"]["PreToolUse"][0]; e["matcher"]=sys.argv[2]; e["hooks"][0]["command"]=sys.argv[3] if len(sys.argv)>3 else e["hooks"][0]["command"]; json.dump(s,open(p,"w"))' "$H/.claude/settings.local.json" "$@"; }
+clean chkecho; sethook Bash 'echo "$HOME/.local/lib/vault-gate/vault-gate.sh"'; inenv_check
+check "--check: a hook that only mentions the verified path is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*not the command install.sh writes" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+clean chkmatcher; sethook Write; inenv_check
+check "--check: the exact command under a non-Bash matcher is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*matcher .Write., not Bash" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+clean chkexact; inenv_check
+check "--check: the exact command under Bash is ok" '[ $RC -eq 0 ] && grep -q "^ok    hook in .*the command install.sh writes" "$T/out"'
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

@@ -5,12 +5,35 @@
 #   install.sh          install or update (VAULT_GATE_REPOINT_SHARED=1: also move a synced ~/.claude's links)
 #   install.sh --check  read only: do the installed copies, links and hook match this checkout's HEAD?
 #                       exit 0 yes | 1 drift | 3 no drift, but the shared links still wait for the repoint
+#   install.sh --print-hook [shared]   the exact hook command install registers (shared: the form a synced
+#                       settings.json uses, naming the ~/.claude/scripts links); --check accepts only these two
 set -euo pipefail
 case "${1:-}" in
     "") MODE=install ;;
     --check) MODE=check ;;
-    *) echo "usage: install.sh [--check]" >&2; exit 2 ;;
+    --print-hook) MODE=print ;;
+    *) echo "usage: install.sh [--check | --print-hook [shared]]" >&2; exit 2 ;;
 esac
+
+# hook_cmd DIR: the PreToolUse-Bash hook, one line of POSIX sh, finding the matcher and the gate in DIR (text, expanded
+# when the hook runs). The matcher answers TRIP + exit 0 or PASS + exit 1; only PASS + 1 lets the command through
+# without the gate. Anything else (matcher missing or unreadable, no python3 or jq, a crash, a timeout, input jq
+# cannot read) runs the gate: it decides. A gate that is missing, or fails with anything but 0 or 2, blocks (exit 2).
+HOOK_TEMPLATE="$(cat <<'HOOK'
+I="$(cat)"; L="@DIR@"; g() { if [ ! -f "$L/vault-gate.sh" ]; then echo "BLOCKED: vault-gate: $L/vault-gate.sh is missing; refusing a command that may run bw (fail closed)." >&2; return 2; fi; bash "$L/vault-gate.sh" </dev/null; s=$?; if [ "$s" -ne 0 ] && [ "$s" -ne 2 ]; then echo "BLOCKED: vault-gate.sh failed (rc $s); refusing a command that may run bw (fail closed)." >&2; return 2; fi; return "$s"; }; if C="$(printf '%s' "$I" | jq -r '.tool_input.command // ""')"; then V="$(printf '%s' "$C" | timeout -k 2 10 python3 -I "$L/vault-gate-match.py")"; r=$?; else V=""; r=99; fi; if [ "$r" -eq 1 ] && [ "$V" = PASS ]; then exit 0; fi; if [ "$r" -ne 0 ] || [ "$V" != TRIP ]; then echo "vault-gate: the matcher failed (rc $r); fail closed: the gate decides" >&2; fi; g
+HOOK
+)"
+hook_cmd() { printf '%s\n' "${HOOK_TEMPLATE//@DIR@/$1}"; }
+HOOK_INSTALLED="$(hook_cmd '$HOME/.local/lib/vault-gate')"
+HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
+if [ "$MODE" = print ]; then
+    case "${2:-}" in
+        "") printf '%s\n' "$HOOK_INSTALLED" ;;
+        shared) printf '%s\n' "$HOOK_SHARED" ;;
+        *) echo "usage: install.sh --print-hook [shared]" >&2; exit 2 ;;
+    esac
+    exit 0
+fi
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 CLAUDE_SCRIPTS="$HOME/.claude/scripts"
@@ -228,21 +251,36 @@ rc_wanted() {
     if [ -z "$body" ]; then printf '%s\n' "$PATH_SNIPPET"; else printf '%s\n\n%s\n\n%s\n' "$PATH_SNIPPET" "$body" "$PATH_SNIPPET"; fi
 }
 rc_current() { [ -f "$1" ] && cmp -s <(rc_wanted "$1") "$1"; }
-# rc_unsupported FILE: prints why and returns 0 when the blocks cannot keep ~/.local/bin first: ahead of a 'return' (a
-# shell that returns there skips the last block), a line of the file's own that changes PATH, or that runs code this
-# check cannot read (source, '.', eval: a sourced env file prepends its own directory). An 'exit' ends the shell, so it
-# is no hole. Deliberately broad: a 'return' inside a function after such a line also counts.
+# rc_unsupported FILE: prints why and returns 0 when the blocks cannot keep ~/.local/bin first. A shell that returns
+# early skips the last block, so every line of the file's own up to its LAST 'return' (the word anywhere outside a
+# comment line, deliberately broad) must be one of the known safe shapes below: the interactive-shell tests of Ubuntu's
+# and Debian's default .bashrc (and Arch's). Anything else there (a PATH change, source, '.', eval, a function, a
+# subshell, any command) is not read, so it is unsupported: fail closed. An 'exit' ends the shell, so it is no hole.
+# Only line numbers are printed, never a line's text (an rc file can hold a secret).
 rc_unsupported() {
     [ -f "$1" ] || return 1
     awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" -v f="$1" '
+        BEGIN {
+            safe["case $- in"]; safe["case \"$-\" in"]; safe["*i*) ;;"]; safe["*i*);;"]
+            safe["*) return;;"]; safe["*) return ;;"]; safe["*)return;;"]; safe["esac"]
+            safe["[ -z \"$PS1\" ] && return"]; safe["[ -z \"${PS1-}\" ] && return"]; safe["[ -z \"${PS1:-}\" ] && return"]
+            safe["[[ $- != *i* ]] && return"]; safe["[[ $- == *i* ]] || return"]
+        }
         $0 == b { skip = 1 } skip { if ($0 == e) skip = 0; next }
-        /^[[:space:]]*#/ { next }
-        !p && /(^|[^A-Za-z0-9_])PATH[+]?=/ { p = FNR; what = "changes PATH" }
-        !p && /(^|[;&|({]|then|do|else)[[:space:]]*(source|[.]|eval)[[:space:]]+[^[:space:]]/ { p = FNR; what = "runs code from elsewhere (source, ., eval)" }
-        p && /(^|[;&|({)[:space:]])return([;)&|[:space:]]|$)/ {
-            printf "%s: line %d returns after line %d %s, so a shell that returns there may not have ~/.local/bin first (unsupported: move that line below the return)\n", f, FNR, p, what
-            found = 1; exit }
-        END { exit !found }' "$1"
+        { n++; no[n] = FNR; text[n] = $0 }
+        $0 !~ /^[[:space:]]*#/ && /(^|[^A-Za-z0-9_])return([^A-Za-z0-9_]|$)/ { last = n }
+        END {
+            if (!last) exit 1
+            for (i = 1; i <= last; i++) {
+                s = text[i]
+                if (s ~ /^[[:space:]]*(#.*)?$/) continue
+                sub(/[[:space:]]+#.*$/, "", s); gsub(/[[:space:]]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
+                if (s in safe) continue
+                printf "%s: line %d comes before the last return (line %d) and is not a shape this check can read, so a shell that returns there may not have ~/.local/bin first (unsupported: move it below the last return)\n", f, no[i], no[last]
+                exit 0
+            }
+            exit 1
+        }' "$1"
 }
 # --- --check: one line per thing, nothing written, nothing that is hashed is run -------------------------------------
 if [ "$MODE" = check ]; then
@@ -323,40 +361,50 @@ if [ "$MODE" = check ]; then
         elif [ "$SHARED" = shared ] && from_checkout "$to" "$(source_of "$n")"; then pending+=("$n")
         else wrong "$l does not link to the installed copy (${to:-not a link})"; fi
     done
-    # every script a vault-gate hook names, in either settings file
-    named="$(python3 -I - "$HOME" "$HOME/.claude/settings.json" "$SETTINGS" <<'PYEOF'
+    # every vault-gate hook in either settings file: only the exact command install writes (or its shared-links form),
+    # under the Bash matcher, is good; the installed form also needs both copies it runs to have passed above. Any other
+    # command that mentions vault-gate is drift, with the paths it names.
+    named="$(python3 -I - "$HOME" "$HOOK_INSTALLED" "$HOOK_SHARED" "$HOME/.claude/settings.json" "$SETTINGS" <<'PYEOF'
 import json, os, re, sys
 
-home = sys.argv[1]
-for path in sys.argv[2:]:
+home, want_installed, want_shared = sys.argv[1:4]
+def clean(x):
+    return re.sub(r"[\t\n\r]", " ", str(x))
+for path in sys.argv[4:]:
     if not os.path.exists(path):
         continue
     try:
         with open(path) as f:
             entries = json.load(f).get("hooks", {}).get("PreToolUse", [])
-        commands = [h.get("command", "") for e in entries for h in e.get("hooks", [])]
-    except (OSError, ValueError, AttributeError):
-        print(f"unreadable\t{path}")
+        pairs = [(e.get("matcher", ""), h.get("command", "")) for e in entries for h in e.get("hooks", [])]
+    except (OSError, ValueError, AttributeError, TypeError):
+        print(f"{path}\tunreadable\t-\t-")
         continue
-    for command in commands:
-        if "vault-gate" not in command:
+    for matcher, command in pairs:
+        if not isinstance(command, str) or "vault-gate" not in command:
+            continue
+        if command in (want_installed, want_shared):
+            print(f"{path}\t{'installed' if command == want_installed else 'shared'}\t{clean(matcher)}\t-")
             continue
         found = [t for t in re.findall(r"""[^\s"'=;|&()<>]+""", command)
                  if "/" in t and ("/vault-gate/" in t or re.fullmatch(r"vault-[a-z-]+\.(sh|py)", t.rsplit("/", 1)[1]))]
         for t in found or ["(no path)"]:
             t = re.sub(r"^(\$\{HOME\}|\$HOME|~)(?=/)", lambda m: home, t)
-            print(f"{path}\t{t}")
+            print(f"{path}\tother\t{clean(matcher)}\t{t}")
 PYEOF
 )" || named=""
     [ -n "$named" ] || wrong "no vault-gate PreToolUse hook in $HOME/.claude/settings.json or $SETTINGS"
-    while IFS=$'\t' read -r from t; do
+    while IFS=$'\t' read -r from kind m t; do
         [ -n "$from" ] || continue
-        n="${t##*/}"
-        if [ "$from" = unreadable ]; then wrong "hook: $t cannot be read"
-        elif [ "$t" = "$INSTALL_DIR/$n" ] && [[ " ${HELPERS[*]} " == *" $n "* ]] && [ "${VERIFIED[$n]:-}" = 1 ]; then good "hook in $from names $t"
-        elif [ "$t" = "$INSTALL_DIR/$n" ]; then wrong "hook in $from names $t, which is not a verified hook helper copy"
-        elif [ "$t" = "$CLAUDE_SCRIPTS/$n" ] && [ -L "$t" ] && [[ " ${HELPERS[*]} " == *" $n "* ]]; then good "hook in $from names the link $t (judged above)"
-        else wrong "hook in $from names $t, which is not an installed path"; fi
+        case "$kind" in
+            unreadable) wrong "hook: $from cannot be read" ;;
+            other) wrong "hook in $from names $t, and is not the command install.sh writes (install.sh --print-hook)" ;;
+            *)
+                if [ "$m" != Bash ]; then wrong "hook in $from is the vault-gate command under matcher '$m', not Bash: it never runs for a Bash call"
+                elif [ "$kind" = shared ]; then good "hook in $from: the command install.sh writes, shared-links form, under Bash (the links are judged above)"
+                elif [ "${VERIFIED[vault-gate.sh]:-}" = 1 ] && [ "${VERIFIED[vault-gate-match.py]:-}" = 1 ]; then good "hook in $from: the command install.sh writes, under Bash, running verified copies"
+                else wrong "hook in $from runs $INSTALL_DIR/vault-gate.sh and vault-gate-match.py, which did not both pass their checks"; fi ;;
+        esac
     done <<<"$(sort -u <<<"$named")"
     if [ "${#pending[@]}" -gt 0 ]; then
         echo "PENDING shared links still point into the checkout: rollout pending (${pending[*]})"
@@ -569,7 +617,7 @@ fi
 
 # -I and a quoted heredoc: nothing from the current directory or the caller's Python settings runs, and no path is
 # pasted into the program
-[ "$SETTINGS" = /dev/null ] || python3 -I - "$SETTINGS" <<'PYEOF'
+[ "$SETTINGS" = /dev/null ] || python3 -I - "$SETTINGS" "$HOOK_INSTALLED" <<'PYEOF'
 import json, os, shutil, sys, tempfile
 
 p = sys.argv[1]
@@ -582,11 +630,7 @@ s.setdefault("hooks", {}).setdefault("PreToolUse", [])
 
 # stdin-JSON hook: jq extracts the command; vault-gate-match.py decides whether it RUNS bw (a command position,
 # never text in quotes/heredocs/comments); only then the gate runs.
-hook_cmd = (
-    "TOOL_INPUT=\"$(jq -r '.tool_input.command // \"\"' 2>/dev/null || echo '')\"; "
-    "if printf '%s' \"$TOOL_INPUT\" | python3 -I \"$HOME/.local/lib/vault-gate/vault-gate-match.py\"; then "
-    "bash \"$HOME/.local/lib/vault-gate/vault-gate.sh\"; fi"
-)
+hook_cmd = sys.argv[2]   # install.sh --print-hook: the one text --check compares with
 
 # Find or create the Bash matcher entry
 bash_entry = None
