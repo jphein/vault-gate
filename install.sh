@@ -249,11 +249,18 @@ done
 # read. Then, in bash, the block takes bash's own state back, whatever the file did and however it was spelled: posix
 # mode by an assignment (no function can stand in for an assignment, and in posix mode the special builtins trap, set,
 # unset, export, return and exit are found before any function), the RETURN, DEBUG and ERR traps and functrace off,
-# functions named like the builtins it uses unset, extdebug off. Bash that cannot be taken back (a read-only
-# POSIXLY_CORRECT or function) ends the shell, exit 97: fail closed (the assignment is tried in a subshell first: a
-# failed one in this shell would only abandon the rest of the file, the PATH repair with it). Then ~/.local/bin goes first, a bw alias, function
-# or remembered path is dropped, and posix mode is put back as it was. POSIX sh: dash reads .profile too (the bash part
-# is skipped there: BASH_VERSINFO is bash's, read-only). Not closed: a DEBUG trap with extdebug can skip any command
+# functions named like the builtins it uses unset, extdebug off. It keeps no state of its own in variables a file could
+# have made read-only first: POSIXLY_CORRECT's own value carries what it was (s<value>, or u for unset; set -o posix
+# sets it and set +o posix unsets it, so it also says whether posix mode was on). A failed assignment would abandon the
+# rest of the block (bash ends the whole compound command), so each assignment after the nested read is tried in a
+# subshell first, POSIXLY_CORRECT before posix mode and the guard and PATH in it; bash that cannot be taken back (a
+# read-only POSIXLY_CORRECT, guard, PATH or builtin-named function) ends the shell, exit 97: fail closed. Then
+# ~/.local/bin goes first, a bw alias, function or remembered path is dropped, a closing check (still in posix mode)
+# confirms PATH, traps, functrace and extdebug, and POSIXLY_CORRECT and posix mode are put back as they were. POSIX
+# sh: dash reads .profile too (the bash part is skipped there: BASH_VERSINFO is bash's, read-only; dash's exit is a
+# special builtin no function can stand in for). The guard's first assignment comes before the nested read: a file
+# read earlier in the same shell could have made it read-only, which leaves this file unread and unrepaired; those
+# files are the system's or have their own block first, which repairs after them. Not closed: a DEBUG trap with extdebug can skip any command
 # that follows it, these included, and a function named exit can stand in for the exit 97 that comes before posix
 # mode; rc_scan refuses what it can read, and rc_resolves looks for both in the shells it starts, a terminal on stdin
 # among them.
@@ -269,16 +276,17 @@ rc_block() {
         "    *)" \
         "        $var=\$\$" \
         "        . \"\$HOME/$name\" || :" \
-        "        $var=" \
         "        case \"\${BASH_VERSINFO-}\" in" \
         "            ?*)" \
         "                ( POSIXLY_CORRECT=y ) 2>/dev/null \\" \
-        "                    || { echo \"vault-gate: POSIXLY_CORRECT is read-only, so bash cannot be taken back and its PATH cannot be trusted: exiting\" >&2; exit 97; }" \
-        "                __vg_o=\$SHELLOPTS __vg_s=\${POSIXLY_CORRECT+y} __vg_v=\${POSIXLY_CORRECT-}" \
-        "                POSIXLY_CORRECT=y" \
+        "                    || { echo \"vault-gate: POSIXLY_CORRECT is read-only (bash cannot be taken back), so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "                case \"\${POSIXLY_CORRECT+s}\" in" \
+        "                    s) POSIXLY_CORRECT=\"s\$POSIXLY_CORRECT\" ;;" \
+        "                    *) POSIXLY_CORRECT=u ;;" \
+        "                esac" \
         "                case \":\$SHELLOPTS:\" in" \
         "                    *:posix:*) ;;" \
-        "                    *) echo \"vault-gate: bash cannot be put in posix mode here, so its PATH cannot be trusted: exiting\" >&2; exit 97 ;;" \
+        "                    *) echo \"vault-gate: bash cannot be put in posix mode here, so PATH cannot be trusted: exiting\" >&2; exit 97 ;;" \
         "                esac" \
         "                trap - RETURN DEBUG ERR" \
         "                set +T" \
@@ -287,6 +295,9 @@ rc_block() {
         "                shopt -u extdebug 2>/dev/null" \
         "                unset 'BASH_ALIASES[bw]' 2>/dev/null ;;" \
         "        esac" \
+        "        ( $var=; PATH=\"\$HOME/.local/bin:\$PATH\" ) 2>/dev/null \\" \
+        "            || { echo \"vault-gate: a read-only $var or PATH would stop this block halfway, so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "        $var=" \
         "        case \"\$PATH\" in" \
         "            \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;" \
         "            *) PATH=\"\$HOME/.local/bin:\$PATH\" ;;" \
@@ -295,11 +306,19 @@ rc_block() {
         "        unalias bw 2>/dev/null || :" \
         "        unset -f bw 2>/dev/null || :" \
         "        hash -r 2>/dev/null || :" \
+        "        case \"\$PATH\" in" \
+        "            \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;" \
+        "            *) echo \"vault-gate: ~/.local/bin is not first after the repair, so PATH cannot be trusted: exiting\" >&2; exit 97 ;;" \
+        "        esac" \
         "        case \"\${BASH_VERSINFO-}\" in" \
         "            ?*)" \
-        "                case \$__vg_s in y) POSIXLY_CORRECT=\$__vg_v ;; *) unset POSIXLY_CORRECT ;; esac" \
-        "                case \":\$__vg_o:\" in *:posix:*) set -o posix ;; *) set +o posix ;; esac" \
-        "                unset __vg_o __vg_s __vg_v ;;" \
+        "                case \$- in *T*) echo \"vault-gate: functrace is still on, so PATH cannot be trusted: exiting\" >&2; exit 97 ;; esac" \
+        "                case \"\$(trap -p RETURN DEBUG ERR)\" in *\"trap -- '\"*) echo \"vault-gate: a RETURN, DEBUG or ERR trap is still set, so PATH cannot be trusted: exiting\" >&2; exit 97 ;; esac" \
+        "                ! shopt -q extdebug 2>/dev/null || { echo \"vault-gate: extdebug is still on, so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "                case \"\$POSIXLY_CORRECT\" in" \
+        "                    s*) POSIXLY_CORRECT=\"\${POSIXLY_CORRECT#s}\" ;;" \
+        "                    *) unset POSIXLY_CORRECT ;;" \
+        "                esac ;;" \
         "        esac" \
         "        return 0 2>/dev/null || exit 0 ;;" \
         "esac" \
@@ -369,6 +388,11 @@ rc_scan() {
                 hit("subverts", "a function named like a builtin")
             if (s ~ W "(readonly|declare[[:space:]]+-[A-Za-z]*r[A-Za-z]*|typeset[[:space:]]+-[A-Za-z]*r[A-Za-z]*)[[:space:]]+([^#]*[[:space:]])?PATH" E)
                 hit("subverts", "a read-only PATH")
+            # what the block itself assigns: its guard (__vault_gate_<file>) and POSIXLY_CORRECT; a read-only one ends
+            # every shell that reads the file with exit 97 (the block fails closed), so install refuses it up front
+            if (q ~ W "(readonly|declare|typeset|local|export)" E && q ~ /(__vault_gate_|__vg_|POSIXLY_CORRECT)/ \
+                && (q ~ W "readonly" E || q ~ /(declare|typeset|local|export)[[:space:]]+-[A-Za-z]*r/))
+                hit("subverts", "a read-only variable the block assigns")
             if (s ~ W "eval" E) hit("unscanned", "eval")
             if (s ~ C "\"?(\\$|`)") hit("unscanned", "a command word built from an expansion")
             t = s
@@ -630,6 +654,16 @@ PYEOF
             BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_FUNC_*) wrong "${e%%=*} is set here: if Claude Code runs its hooks in bash with this environment, it runs before the hook's first line (unset it, or export no function)" ;;
         esac
     done < <(env -0 2>/dev/null)
+    # Claude Code runs commands in $SHELL: only bash's start files are measured (by --check, and by install before it
+    # writes); and it reads its settings from CLAUDE_CONFIG_DIR when that is set: the hook judged and registered here,
+    # in $HOME/.claude, would not be the one it runs. Install refuses on either, as --check reports it.
+    case "${SHELL:-}" in
+        */bash) ;;
+        *) wrong "SHELL is '${SHELL:-unset}', not bash: only bash's start files are measured, so which bw its shells run is unknown" ;;
+    esac
+    if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ "${CLAUDE_CONFIG_DIR%/}" != "$HOME/.claude" ]; then
+        wrong "CLAUDE_CONFIG_DIR is $CLAUDE_CONFIG_DIR: Claude Code reads its settings there, not from $HOME/.claude where the hook is checked and registered"
+    fi
     # What --check cannot see, said rather than passed over
     if [ "$pinned" = 1 ]; then echo "NOT COVERED  the settings of folders other than $PWD and those above it: a disableAllHooks there is beaten by the managed hook"
     else echo "NOT COVERED  the settings of folders other than $PWD and those above it: a .claude/settings*.json there with disableAllHooks turns the hook off for sessions started there (only a hook in managed settings survives that; run --check from that folder to read it)"; fi
@@ -699,15 +733,6 @@ if [ "$MODE" = check ]; then
     # second check, measured: real shells started from these files, bare and in this environment
     if why="$(rc_resolves "$HOME")"; then good "bash -ic, -lc and -lic started from $HOME's files, bare and in this environment, all run $LOCAL_BIN/bw, bash untouched (measured)"
     else echo "UNSUPPORTED $why"; drift=1; fi
-    # Claude Code runs commands in $SHELL: only bash's start files are measured above
-    case "${SHELL:-}" in
-        */bash) ;;
-        *) wrong "SHELL is '${SHELL:-unset}', not bash: only bash's start files are measured, so which bw its shells run is unknown" ;;
-    esac
-    # and reads its settings from CLAUDE_CONFIG_DIR when that is set: the hook below would not be the one it runs
-    if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ "${CLAUDE_CONFIG_DIR%/}" != "$HOME/.claude" ]; then
-        wrong "CLAUDE_CONFIG_DIR is $CLAUDE_CONFIG_DIR: Claude Code reads its settings there, not from $HOME/.claude where the hook is checked"
-    fi
     # the wrapper's names on PATH
     for l in "$LOCAL_BIN/bw" "$ALT_DIR/bw"; do
         [ "$l" = "$LOCAL_BIN/bw" ] || [ -e "$l" ] || [ -L "$l" ] || continue

@@ -227,7 +227,7 @@ check "a linked settings.local.json is not written through" '[ $RC -eq 0 ] && [ 
 HELPERS="vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh"
 for_all_links() { local f; for f in $HELPERS bw; do [ "$(readlink "$H/.claude/scripts/$f")" = "$H/.local/lib/vault-gate/$f" ] || return 1; done; }
 # install's own writes: no linked directory or file is written through, and no planted module runs
-hooked() { inenv install.sh VAULT_GATE_NO_HOOK=; }
+hooked() { inenv install.sh VAULT_GATE_NO_HOOK= "$@"; }
 SET='{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"keep-me"}]}]}}'
 nothing() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config/vault-gate/config" ]; }
 
@@ -949,7 +949,9 @@ RC
 inenv install.sh VAULT_GATE_RC_UNSCANNED_OK="test: the eval is known"
 check "install: an extdebug DEBUG trap only under a terminal, hidden in eval: the terminal shell catches it, refused" '[ $RC -ne 0 ] && grep -q "a terminal on stdin" "$T/out" && untouched'
 newhome r7ro; printf 'readonly POSIXLY_CORRECT\n' > "$H/.bashrc"; inenv install.sh
-check "install: a read-only POSIXLY_CORRECT (bash cannot be taken back) ends the measured shells: refused" '[ $RC -ne 0 ] && grep -q "printed no answer" "$T/out" && untouched'
+check "install: a read-only POSIXLY_CORRECT is refused as changing bash itself (read)" '[ $RC -ne 0 ] && grep -q "changes bash itself, .*\.bashrc:1 (a read-only variable the block assigns)" "$T/out" && untouched'
+newhome r7roe; printf '%s\n' 'eval "$(printf '"'"'\162\145\141\144\157\156\154\171 POSIXLY_CORRECT'"'"')"' > "$H/.bashrc"; inenv install.sh VAULT_GATE_RC_UNSCANNED_OK="test: the eval is known"
+check "install: a read-only POSIXLY_CORRECT hidden in eval (accepted unread) ends the measured shells: refused" '[ $RC -ne 0 ] && grep -q "printed no answer" "$T/out" && untouched'
 rcclean r7ro2; printf 'readonly POSIXLY_CORRECT\n' >> "$H/.bashrc"
 env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin bash -ic 'echo reached' </dev/null > "$T/r7ro.out" 2>&1; RC=$?
 check "...appended to an installed .bashrc: the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: POSIXLY_CORRECT is read-only" "$T/r7ro.out" && ! grep -q reached "$T/r7ro.out"'
@@ -1081,4 +1083,45 @@ newhome r7nh; inenv install.sh
 check "install with VAULT_GATE_NO_HOOK and no hook yet: installed, and it says --check reports it until the shared settings carry it" '[ $RC -eq 0 ] && grep -q "NOTE  no hook as install.sh writes it .*VAULT_GATE_NO_HOOK" "$T/out"'
 newhome r7ok; hooked
 check "install: the settings verdict is printed, the hook it registers counted" '[ $RC -eq 0 ] && grep -q "ok    hook in $H/.claude/settings.json (user): the command install.sh writes, under Bash" "$T/out" && grep -q "^NOT COVERED" "$T/out"'
+
+# --- #37 r1 #1: nothing the block assigns can be pre-bound read-only to stop it halfway ---------------------------
+# a shell started outside / (every measured shell starts in /); npm's CLI first in PATH when the block did not finish
+from_home() { ( cd "$H" && env -i HOME="$H" TERM=dumb PATH="$T/realcli:/usr/bin:/bin" bash -ic 'printf "BW=%s\\n" "$(command -v bw)"; echo reached' </dev/null > "$T/fh.out" 2>&1 ); RC=$?; }
+npm8() { mkdir -p "$H/.npm-global/bin"; printf '#!/bin/sh\n' > "$H/.npm-global/bin/bw"; chmod 755 "$H/.npm-global/bin/bw"; }
+POISON='if [ "$PWD" != / ]; then
+    readonly %s
+    PATH="$HOME/.npm-global/bin:$PATH"
+fi
+'
+newhome r8lit; npm8; printf "$POISON" '__vg_o=poison' > "$H/.bashrc"; inenv install.sh
+check "install: the reviewer's read-only __vg_o (under PWD != /) is refused as changing bash itself, untouched" '[ $RC -ne 0 ] && grep -q "changes bash itself, .*\.bashrc:2 (a read-only variable the block assigns)" "$T/out" && untouched'
+rcclean r8app; npm8; printf "$POISON" '__vg_o=poison' >> "$H/.bashrc"; from_home
+check "...appended to an installed .bashrc: a shell started in HOME runs local bin first (the block has no scratch variables)" '[ "$(sed -n "s/^BW=//p" "$T/fh.out")" = "$LINK" ]'
+rcclean r8guard; npm8; printf "$POISON" '__vault_gate_bashrc' >> "$H/.bashrc"; from_home
+check "a read-only guard variable (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: a read-only __vault_gate_bashrc or PATH would stop this block halfway" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+rcclean r8path; npm8; printf "$POISON" 'PATH' >> "$H/.bashrc"; from_home
+check "a read-only PATH with npm first (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: a read-only __vault_gate_bashrc or PATH would stop this block halfway" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+rcclean r8pc; npm8; printf "$POISON" 'POSIXLY_CORRECT' >> "$H/.bashrc"; from_home
+check "a read-only POSIXLY_CORRECT (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: POSIXLY_CORRECT is read-only" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+newhome r8evalg; npm8; printf '%s\n' 'if [ "$PWD" != / ]; then eval "$(printf '"'"'\162\145\141\144\157\156\154\171 __vault_gate_bashrc'"'"')"; fi' > "$H/.bashrc"; inenv install.sh VAULT_GATE_RC_UNSCANNED_OK="test: the eval is known"
+check "install: a read-only guard hidden in eval under PWD != / (accepted unread) installs" '[ $RC -eq 0 ]'
+from_home
+check "...and a shell started in HOME exits 97 rather than run with the block half done" '[ $RC -eq 97 ] && ! grep -q reached "$T/fh.out"'
+for spelled in 'declare -r POSIXLY_CORRECT=1' 'typeset -r __vault_gate_profile' 'readonly "__vault_gate_bashrc"'; do
+  newhome "r8sp$((s8=${s8:-0}+1))"; printf '%s\n' "$spelled" > "$H/.bashrc"; inenv install.sh
+  check "install: '$spelled' is refused as changing bash itself" '[ $RC -ne 0 ] && grep -q "a read-only variable the block assigns" "$T/out" && untouched'
+done
+newhome r8ok; npm8; printf 'readonly MY_SETTING=1\nset -o posix\n' > "$H/.bashrc"; hooked
+check "install: another read-only variable is not refused, and posix mode is put back as the file left it" '[ $RC -eq 0 ] && [ "$(env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin bash -ic "shopt -oq posix && echo P\${POSIXLY_CORRECT+:\$POSIXLY_CORRECT} || echo N" </dev/null 2>/dev/null | tail -n 1)" = P:y ]'
+
+# --- #37 r1 #2: CLAUDE_CONFIG_DIR and SHELL are judged by install as --check judges them ---------------------------
+newhome r8ccd; mkdir -p "$T/other-claude"; hooked CLAUDE_CONFIG_DIR="$T/other-claude"
+check "install: a CLAUDE_CONFIG_DIR other than ~/.claude is refused, nothing installed or registered" '[ $RC -ne 0 ] && grep -q "DRIFT CLAUDE_CONFIG_DIR is $T/other-claude" "$T/out" && grep -q "nothing installed" "$T/out" && [ ! -e "$COPY" ] && [ ! -e "$H/.claude/settings.json" ]'
+newhome r8ccdnh; inenv install.sh CLAUDE_CONFIG_DIR="$T/other-claude"
+check "install with VAULT_GATE_NO_HOOK: the other CLAUDE_CONFIG_DIR is refused too" '[ $RC -ne 0 ] && grep -q "DRIFT CLAUDE_CONFIG_DIR is" "$T/out" && [ ! -e "$COPY" ]'
+newhome r8ccdok; hooked CLAUDE_CONFIG_DIR="$H/.claude/"
+check "install: CLAUDE_CONFIG_DIR naming ~/.claude (trailing slash) installs" '[ $RC -eq 0 ] && grep -q vault-gate "$H/.claude/settings.json"'
+newhome r8shell; hooked SHELL=/usr/bin/zsh
+check "install: a SHELL other than bash is refused, as --check reports it" '[ $RC -ne 0 ] && grep -q "DRIFT SHELL is ./usr/bin/zsh., not bash" "$T/out" && [ ! -e "$COPY" ]'
+
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
