@@ -823,7 +823,7 @@ newhome r5srcsys; printf '. /etc/os-release\n' > "$H/.bashrc"; hooked
 check "install: a . of a root-owned system file is not read into, and installs" '[ $RC -eq 0 ]'
 newhome r5evaltrap; printf '%s\n' 'eval "$(printf '"'"'\164\162\141\160 : DEBUG'"'"')"' > "$H/.bashrc"; inenv install.sh VAULT_GATE_RC_UNSCANNED_OK=test
 check "install: a DEBUG trap hidden in eval (accepted unread) is taken back by the block: installs" '[ $RC -eq 0 ]'
-check "...and an interactive shell started from it has no DEBUG trap left" '[ -z "$(env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin bash -ic "trap -p DEBUG" </dev/null 2>/dev/null)" ]'
+check "...and an interactive shell started from it has no DEBUG trap left" '[ "$(env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin bash -ic "printf \"[%s]\\n\" \"\$(trap -p DEBUG)\"" </dev/null 2>/dev/null | tail -n 1)" = "[]" ]'
 rcclean chkr5trap; printf 'trap : RETURN\n' >> "$H/.bashrc"; inenv_check
 check "--check: a trap appended to an installed .bashrc is unsupported" '[ $RC -eq 1 ] && grep -q "^UNSUPPORTED code that changes bash itself, .*\.bashrc" "$T/out"'
 rcclean chkr5old; printf '%s\ncase "$PATH" in\n    "$HOME/.local/bin"|"$HOME/.local/bin:"*) ;;\n    *) export PATH="$HOME/.local/bin:$PATH" ;;\nesac\n%s\n' "$BEGIN" "$END" > "$H/.bashrc"; inenv_check
