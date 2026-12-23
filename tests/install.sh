@@ -592,7 +592,8 @@ check "login: the same private-dir check and umask before any write" 'grep -q "u
 newhome early; printf 'case $- in\n    *i*) ;;\n      *) return;;\nesac\nexport PATH="%s:$PATH"\n' "$T/realcli" > "$H/.bashrc"; hooked
 check "an early return in .bashrc: install exits 0" '[ $RC -eq 0 ]'
 check "a non-interactive shell that returns early has local bin first" '[ "$(first "$T/realcli:$H/.local/bin:/usr/bin:/bin")" = "$LINK" ]'
-check "an interactive shell that reads the whole file has local bin first" '[ "$(env -i HOME="$H" TERM=dumb PATH="$T/realcli:$H/.local/bin:/usr/bin:/bin" bash -i -c "command -v bw" 2>/dev/null </dev/null)" = "$LINK" ]'
+# (its last line: an interactive shell may print a greeting first, as Ubuntu's /etc/bash.bashrc does on serialhub)
+check "an interactive shell that reads the whole file has local bin first" '[ "$(env -i HOME="$H" TERM=dumb PATH="$T/realcli:$H/.local/bin:/usr/bin:/bin" bash -i -c "command -v bw" 2>/dev/null </dev/null | tail -n 1)" = "$LINK" ]'
 inenv_check
 check "--check: that .bashrc is ok" 'grep -q "^ok    $H/.bashrc" "$T/out"'
 printf 'export PATH="%s:$PATH"\n[ -z "$PS1" ] && return\n' "$T/realcli" >> "$H/.bashrc"; inenv_check
