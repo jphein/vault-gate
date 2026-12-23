@@ -86,8 +86,20 @@ COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD)" \
 WANT="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:bw-wrapper.sh" | sha256sum | cut -d' ' -f1)"
 [ "$(sha "$WRAPPER_SRC")" = "$WANT" ] \
     || { echo "  ERROR: bw-wrapper.sh differs from commit $COMMIT: nothing installed" >&2; exit 1; }
-for dir in "$INSTALL_DIR" "$LOCAL_BIN"; do
+PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
+PATH_MARKER_END="# <<< vault-gate PATH <<<"
+RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
+# every directory something is written in or removed from, then every file that is rewritten: a link there is refused,
+# never followed. All of it before the first change.
+for dir in "$HOME" "$CONFIG_DIR" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN"; do
     chain_safe "$dir" || { echo "  nothing installed" >&2; exit 1; }
+done
+no_link() { [ ! -L "$1" ] || { echo "  ERROR: $1 is a symlink, and install would write it: nothing installed" >&2; exit 1; }; }
+no_link "$CONFIG_FILE"
+[ -n "${VAULT_GATE_NO_HOOK:-}" ] || no_link "$SETTINGS"
+for rcfile in "${RC_FILES[@]}"; do
+    # one that already carries the block is only read
+    [ ! -f "$rcfile" ] || grep -qF "$PATH_MARKER_BEGIN" "$rcfile" || no_link "$rcfile"
 done
 # Neither the copy nor the link may sit in a folder Syncthing shares, as this host's own config lists them. No config
 # means the folders are unknown: refused, unless VAULT_GATE_SYNC_ROOTS_OK=<reason> says why that is right here.
@@ -121,7 +133,7 @@ for config in configs:
 PYEOF
 
 # 1. Create default config if not present
-mkdir -p "$CONFIG_DIR"
+chain_safe "$CONFIG_DIR" create
 if [ ! -f "$CONFIG_FILE" ]; then
     cat > "$CONFIG_FILE" <<'EOF'
 # vault-gate storage backend for the BW session token.
@@ -135,7 +147,7 @@ else
 fi
 
 # 2. Symlink scripts
-mkdir -p "$CLAUDE_SCRIPTS"
+chain_safe "$CLAUDE_SCRIPTS" create
 for script in vault-gate.sh vault-unlock.sh vault-unlock-inline.sh vault-login.sh vault-gate-match.py; do
     target="$CLAUDE_SCRIPTS/$script"
     src="$REPO_ROOT/$script"
@@ -181,8 +193,6 @@ else
 fi
 
 # 4. Ensure ~/.local/bin precedes the real bw in PATH (idempotent, marker-guarded)
-PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
-PATH_MARKER_END="# <<< vault-gate PATH <<<"
 PATH_SNIPPET="$PATH_MARKER_BEGIN
 case \":\$PATH:\" in
     *\":\$HOME/.local/bin:\"*) ;;
@@ -190,12 +200,16 @@ case \":\$PATH:\" in
 esac
 $PATH_MARKER_END"
 
-for rcfile in "$HOME/.bashrc" "$HOME/.profile"; do
+for rcfile in "${RC_FILES[@]}"; do
     [ -f "$rcfile" ] || continue
     if grep -qF "$PATH_MARKER_BEGIN" "$rcfile"; then
         echo "  PATH snippet already in $rcfile"
     else
-        printf '\n%s\n' "$PATH_SNIPPET" >> "$rcfile"
+        # a new file beside it, renamed over: the old one is never opened for writing
+        new="$(mktemp "${rcfile%/*}/.vault-gate.XXXXXX")"
+        cp -p -- "$rcfile" "$new"
+        printf '\n%s\n' "$PATH_SNIPPET" >> "$new"
+        mv -fT -- "$new" "$rcfile"
         echo "  appended PATH snippet to $rcfile"
     fi
 done
@@ -207,25 +221,26 @@ if [ -n "${VAULT_GATE_NO_HOOK:-}" ]; then
     echo "  hook registration skipped (VAULT_GATE_NO_HOOK); the global settings.json carries it"
     SETTINGS=/dev/null
 fi
-if [ "$SETTINGS" != /dev/null ] && [ ! -f "$SETTINGS" ]; then
-    echo '{}' > "$SETTINGS"
-fi
 
-[ "$SETTINGS" = /dev/null ] || python3 - <<PYEOF
-import json, sys
+# -I and a quoted heredoc: nothing from the current directory or the caller's Python settings runs, and no path is
+# pasted into the program
+[ "$SETTINGS" = /dev/null ] || python3 -I - "$SETTINGS" <<'PYEOF'
+import json, os, shutil, sys, tempfile
 
-p = "$SETTINGS"
-with open(p) as f:
-    s = json.load(f)
+p = sys.argv[1]
+s = {}
+if os.path.lexists(p):
+    with open(p) as f:
+        s = json.load(f)
 
 s.setdefault("hooks", {}).setdefault("PreToolUse", [])
 
 # stdin-JSON hook: jq extracts the command; vault-gate-match.py decides whether it RUNS bw (a command position,
 # never text in quotes/heredocs/comments); only then the gate runs.
 hook_cmd = (
-    "TOOL_INPUT=\"\$(jq -r '.tool_input.command // \"\"' 2>/dev/null || echo '')\"; "
-    "if printf '%s' \"\$TOOL_INPUT\" | python3 -I \"\$HOME/.claude/scripts/vault-gate-match.py\"; then "
-    "bash \"\$HOME/.claude/scripts/vault-gate.sh\"; fi"
+    "TOOL_INPUT=\"$(jq -r '.tool_input.command // \"\"' 2>/dev/null || echo '')\"; "
+    "if printf '%s' \"$TOOL_INPUT\" | python3 -I \"$HOME/.claude/scripts/vault-gate-match.py\"; then "
+    "bash \"$HOME/.claude/scripts/vault-gate.sh\"; fi"
 )
 
 # Find or create the Bash matcher entry
@@ -251,8 +266,12 @@ bash_entry["hooks"].append({
     "timeout": 130000,
 })
 
-with open(p, "w") as f:
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".vault-gate.")
+with os.fdopen(fd, "w") as f:
     json.dump(s, f, indent=4)
+if os.path.lexists(p):
+    shutil.copymode(p, tmp)
+os.replace(tmp, p)
 
 print(f"  registered PreToolUse-Bash vault-gate hook in {p}")
 PYEOF

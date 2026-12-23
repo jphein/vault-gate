@@ -192,4 +192,38 @@ check "the hook leaves a plain settings.local.json" '! grep -q vault-gate "$H/.c
 newhome settingslink; mkdir -p "$H/.claude"; printf '%s' "$HOOKS" > "$T/victim.json"; ln -s "$T/victim.json" "$H/.claude/settings.local.json"; inenv uninstall.sh
 check "a linked settings.local.json is not written through" '[ $RC -eq 0 ] && [ "$(cat "$T/victim.json")" = "$HOOKS" ] && [ -L "$H/.claude/settings.local.json" ]'
 
+# install's own writes: no linked directory or file is written through, and no planted module runs
+hooked() { inenv install.sh VAULT_GATE_NO_HOOK=; }
+SET='{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"keep-me"}]}]}}'
+nothing() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config/vault-gate/config" ]; }
+
+newhome jsonplant; mkdir -p "$T/cwd"; printf 'open("%s/json-ran","w").close()\nraise SystemExit(0)\n' "$T" > "$T/cwd/json.py"
+pushd "$T/cwd" >/dev/null; hooked; popd >/dev/null
+check "a json.py in the current directory is not run by hook registration" '[ $RC -eq 0 ] && [ ! -e "$T/json-ran" ] && grep -q "vault-gate.sh" "$H/.claude/settings.local.json"'
+check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(jq\" in c and \"\$HOME/.claude\" in c and \"\$TOOL_INPUT\" in c else 1)" "$H/.claude/settings.local.json"'
+
+newhome dotclaude; mkdir -p "$T/dotclaude.real"; ln -s "$T/dotclaude.real" "$H/.claude"; hooked
+check "a linked ~/.claude: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ -z "$(ls -A "$T/dotclaude.real")" ]'
+newhome dotconfig; mkdir -p "$T/dotconfig.real"; ln -s "$T/dotconfig.real" "$H/.config"; hooked
+check "a linked ~/.config: refused, nothing written" '[ $RC -ne 0 ] && [ ! -e "$COPY" ] && [ -z "$(ls -A "$T/dotconfig.real")" ]'
+newhome setlink; mkdir -p "$H/.claude"; printf '%s' "$SET" > "$T/set.victim"; ln -s "$T/set.victim" "$H/.claude/settings.local.json"; hooked
+check "a linked settings file: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ "$(cat "$T/set.victim")" = "$SET" ]'
+inenv install.sh
+check "a linked settings file that would not be written is no obstacle" '[ $RC -eq 0 ] && [ "$(cat "$T/set.victim")" = "$SET" ]'
+newhome cfglink; mkdir -p "$H/.config/vault-gate"; ln -s "$T/cfg.victim" "$H/.config/vault-gate/config"; inenv install.sh
+check "a linked config file: refused, its target not created" '[ $RC -ne 0 ] && [ ! -e "$T/cfg.victim" ] && [ ! -e "$COPY" ]'
+newhome rclink; echo mine > "$T/rc.victim"; ln -s "$T/rc.victim" "$H/.bashrc"; inenv install.sh
+check "a linked rc file: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ "$(cat "$T/rc.victim")" = mine ]'
+newhome rcdone; rc_with_block "$T/rc.done"; before="$(cat "$T/rc.done")"; ln -s "$T/rc.done" "$H/.bashrc"; inenv install.sh
+check "a linked rc file that already has the block is only read" '[ $RC -eq 0 ] && [ -L "$H/.bashrc" ] && [ "$(cat "$T/rc.done")" = "$before" ]'
+
+newhome replace; echo mine > "$H/.bashrc"; chmod 600 "$H/.bashrc"; mkdir -p "$H/.claude"; printf '%s' "$SET" > "$H/.claude/settings.local.json"; chmod 640 "$H/.claude/settings.local.json"
+ln "$H/.bashrc" "$T/rc.hard"; ln "$H/.claude/settings.local.json" "$T/set.hard"; hooked
+check "the rc file is replaced by rename, mode kept" '[ $RC -eq 0 ] && [ "$(cat "$T/rc.hard")" = mine ] && grep -qF "$BEGIN" "$H/.bashrc" && [ "$(stat -c %a "$H/.bashrc")" = 600 ]'
+check "settings are replaced by rename, mode and other keys kept" '[ "$(cat "$T/set.hard")" = "$SET" ] && [ "$(stat -c %a "$H/.claude/settings.local.json")" = 640 ] && grep -q keep-me "$H/.claude/settings.local.json" && grep -q vault-gate "$H/.claude/settings.local.json"'
+check "no temporary file is left beside them" '[ -z "$(find "$H" -name ".vault-gate.*")" ]'
+
+newhome umask002; old="$(umask)"; umask 002; inenv install.sh; rc1=$RC; inenv install.sh; umask "$old"
+check "under umask 002 what install creates passes its own check on a second run" '[ $rc1 -eq 0 ] && [ $RC -eq 0 ]'
+
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
