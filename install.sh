@@ -19,13 +19,14 @@ esac
 # when the hook runs). The matcher answers TRIP + exit 0 or PASS + exit 1; only PASS + 1 lets the command through
 # without the gate. Anything else (matcher missing or unreadable, no python3 or jq, a crash, a timeout, input jq
 # cannot read) runs the gate: it decides. A gate that is missing, or fails with anything but 0 or 2, blocks (exit 2).
-# Every program it starts is named by absolute path, never looked up on PATH: jq, and the matcher under env -i with an
-# absolute timeout and python3 -I. The gate runs as /bin/bash -p with BASH_ENV, ENV, SHELLOPTS and BASHOPTS removed, so
+# Every program it starts is named by absolute path, never looked up on PATH: cat (its input), jq, and the matcher under
+# env -i with an absolute timeout and python3 -I. Every other command word is a shell keyword or a builtin of both sh
+# and bash (echo, printf, [, return, exit); tests/install.sh checks that no other bare word stands at a command position. The gate runs as /bin/bash -p with BASH_ENV, ENV, SHELLOPTS and BASHOPTS removed, so
 # no startup file and no exported function or option runs before its first line (bash --norc does not stop BASH_ENV).
 # Not covered here: the shell Claude Code runs this line in reads its own environment first (install.sh --check
 # refuses a BASH_ENV, ENV, SHELLOPTS, BASHOPTS or exported function in the environment it runs in).
 HOOK_TEMPLATE="$(cat <<'HOOK'
-I="$(cat)"; L="@DIR@"; g() { if [ ! -f "$L/vault-gate.sh" ]; then echo "BLOCKED: vault-gate: $L/vault-gate.sh is missing; refusing a command that may run bw (fail closed)." >&2; return 2; fi; /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS /bin/bash -p "$L/vault-gate.sh" </dev/null; s=$?; if [ "$s" -ne 0 ] && [ "$s" -ne 2 ]; then echo "BLOCKED: vault-gate.sh failed (rc $s); refusing a command that may run bw (fail closed)." >&2; return 2; fi; return "$s"; }; if C="$(printf '%s' "$I" | /usr/bin/jq -r '.tool_input.command // ""')"; then V="$(printf '%s' "$C" | /usr/bin/env -i /usr/bin/timeout -k 2 10 /usr/bin/python3 -I "$L/vault-gate-match.py")"; r=$?; else V=""; r=99; fi; if [ "$r" -eq 1 ] && [ "$V" = PASS ]; then exit 0; fi; if [ "$r" -ne 0 ] || [ "$V" != TRIP ]; then echo "vault-gate: the matcher failed (rc $r); fail closed: the gate decides" >&2; fi; g
+I="$(/usr/bin/cat)"; L="@DIR@"; g() { if [ ! -f "$L/vault-gate.sh" ]; then echo "BLOCKED: vault-gate: $L/vault-gate.sh is missing; refusing a command that may run bw (fail closed)." >&2; return 2; fi; /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS /bin/bash -p "$L/vault-gate.sh" </dev/null; s=$?; if [ "$s" -ne 0 ] && [ "$s" -ne 2 ]; then echo "BLOCKED: vault-gate.sh failed (rc $s); refusing a command that may run bw (fail closed)." >&2; return 2; fi; return "$s"; }; if C="$(printf '%s' "$I" | /usr/bin/jq -r '.tool_input.command // ""')"; then V="$(printf '%s' "$C" | /usr/bin/env -i /usr/bin/timeout -k 2 10 /usr/bin/python3 -I "$L/vault-gate-match.py")"; r=$?; else V=""; r=99; fi; if [ "$r" -eq 1 ] && [ "$V" = PASS ]; then exit 0; fi; if [ "$r" -ne 0 ] || [ "$V" != TRIP ]; then echo "vault-gate: the matcher failed (rc $r); fail closed: the gate decides" >&2; fi; g
 HOOK
 )"
 hook_cmd() { printf '%s\n' "${HOOK_TEMPLATE//@DIR@/$1}"; }
@@ -245,21 +246,47 @@ done
 # rc_block FILE: the one vault-gate block, FIRST in the file. The rest of the file runs inside it, as a nested '.' (a
 # per-file guard, this shell's PID, tells the nested read to skip the block), so nothing written there can skip the
 # lines after: a 'return' anywhere in it, written out or built at run time, under any condition, only ends the nested
-# read. Then ~/.local/bin goes first, and a bw alias, function or remembered path is dropped. POSIX sh: dash reads
-# .profile too. What could still beat it is code that changes bash itself (a RETURN trap, a function named like a
-# builtin): rc_scan refuses that where it can read it, and rc_resolves looks for it in the shells it starts.
+# read. Then, in bash, the block takes bash's own state back, whatever the file did and however it was spelled: posix
+# mode by an assignment (no function can stand in for an assignment, and in posix mode the special builtins trap, set,
+# unset, export, return and exit are found before any function), the RETURN, DEBUG and ERR traps and functrace off,
+# functions named like the builtins it uses unset, extdebug off. Bash that cannot be taken back (a read-only
+# POSIXLY_CORRECT or function) ends the shell, exit 97: fail closed (the assignment is tried in a subshell first: a
+# failed one in this shell would only abandon the rest of the file, the PATH repair with it). Then ~/.local/bin goes first, a bw alias, function
+# or remembered path is dropped, and posix mode is put back as it was. POSIX sh: dash reads .profile too (the bash part
+# is skipped there: BASH_VERSINFO is bash's, read-only). Not closed: a DEBUG trap with extdebug can skip any command
+# that follows it, these included, and a function named exit can stand in for the exit 97 that comes before posix
+# mode; rc_scan refuses what it can read, and rc_resolves looks for both in the shells it starts, a terminal on stdin
+# among them.
 rc_block() {
     local name="${1##*/}" var
     var="__vault_gate_$(printf '%s' "${name#.}" | tr -c 'A-Za-z0-9' _)"
     printf '%s\n' "$PATH_MARKER_BEGIN" \
         "# Keep this block first: the rest of this file runs inside it (a nested '.'), so a 'return' there cannot skip" \
-        "# the lines below; then ~/.local/bin goes first and any bw alias, function or remembered path is dropped." \
+        "# the lines below. Then bash's own state is taken back (traps, functrace, extdebug, functions named like the" \
+        "# builtins used here), ~/.local/bin goes first and any bw alias, function or remembered path is dropped." \
         "case \"\${$var:-}\" in" \
         "    \"\$\$\") ;;" \
         "    *)" \
         "        $var=\$\$" \
         "        . \"\$HOME/$name\" || :" \
         "        $var=" \
+        "        case \"\${BASH_VERSINFO-}\" in" \
+        "            ?*)" \
+        "                ( POSIXLY_CORRECT=y ) 2>/dev/null \\" \
+        "                    || { echo \"vault-gate: POSIXLY_CORRECT is read-only, so bash cannot be taken back and its PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "                __vg_o=\$SHELLOPTS __vg_s=\${POSIXLY_CORRECT+y} __vg_v=\${POSIXLY_CORRECT-}" \
+        "                POSIXLY_CORRECT=y" \
+        "                case \":\$SHELLOPTS:\" in" \
+        "                    *:posix:*) ;;" \
+        "                    *) echo \"vault-gate: bash cannot be put in posix mode here, so its PATH cannot be trusted: exiting\" >&2; exit 97 ;;" \
+        "                esac" \
+        "                trap - RETURN DEBUG ERR" \
+        "                set +T" \
+        "                unset -f return exit unset export unalias shopt hash set trap bw \\" \
+        "                    || { echo \"vault-gate: a read-only function stands in for a builtin, so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "                shopt -u extdebug 2>/dev/null" \
+        "                unset 'BASH_ALIASES[bw]' 2>/dev/null ;;" \
+        "        esac" \
         "        case \"\$PATH\" in" \
         "            \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;" \
         "            *) PATH=\"\$HOME/.local/bin:\$PATH\" ;;" \
@@ -268,6 +295,12 @@ rc_block() {
         "        unalias bw 2>/dev/null || :" \
         "        unset -f bw 2>/dev/null || :" \
         "        hash -r 2>/dev/null || :" \
+        "        case \"\${BASH_VERSINFO-}\" in" \
+        "            ?*)" \
+        "                case \$__vg_s in y) POSIXLY_CORRECT=\$__vg_v ;; *) unset POSIXLY_CORRECT ;; esac" \
+        "                case \":\$__vg_o:\" in *:posix:*) set -o posix ;; *) set +o posix ;; esac" \
+        "                unset __vg_o __vg_s __vg_v ;;" \
+        "        esac" \
         "        return 0 2>/dev/null || exit 0 ;;" \
         "esac" \
         "$PATH_MARKER_END"
@@ -324,10 +357,13 @@ rc_scan() {
         /^[[:space:]]*#/ { next }
         {
             s = $0; W = "(^|[^A-Za-z0-9_./-])"; E = "([^A-Za-z0-9_./-]|$)"; C = "(^|[;&|({`]|then|do|else)[[:space:]]*"
-            if (s ~ W "trap" E) hit("subverts", "trap")
-            if (s ~ /extdebug|functrace/) hit("subverts", "extdebug or functrace")
-            if (s ~ W "set[[:space:]]+[-+][A-Za-z]*T") hit("subverts", "set -T")
-            if (s ~ C "enable[[:space:]]") hit("subverts", "enable")
+            # the keywords also with quote characters and backslashes taken out (tr""ap, ext\debug): a first filter
+            # only; the block takes bash back at run time however it was spelled
+            q = s; gsub(/["\047\\]/, "", q)
+            if (s ~ W "trap" E || q ~ W "trap" E) hit("subverts", "trap")
+            if (s ~ /extdebug|functrace/ || q ~ /extdebug|functrace/) hit("subverts", "extdebug or functrace")
+            if (s ~ W "set[[:space:]]+[-+][A-Za-z]*T" || q ~ W "set[[:space:]]+[-+][A-Za-z]*T") hit("subverts", "set -T")
+            if (s ~ C "enable[[:space:]]" || q ~ C "enable[[:space:]]") hit("subverts", "enable")
             if (s ~ W "(function[[:space:]]+)?(return|builtin|unalias|unset|hash|export|command|exit|trap|shopt|set|type|printf|case|source|eval|bw)[[:space:]]*\\(\\)" \
                 || s ~ W "function[[:space:]]+(return|builtin|unalias|unset|hash|export|command|exit|trap|shopt|set|type|printf|source|eval|bw)([[:space:]{(]|$)")
                 hit("subverts", "a function named like a builtin")
@@ -339,7 +375,8 @@ rc_scan() {
             while (match(t, C "\\\\?(source|\\.)[[:space:]]+[^[:space:];&|)]+")) {
                 a = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
                 sub(/^.*(source|\.)[[:space:]]+/, "", a); gsub(/"/, "", a); gsub(/\047/, "", a)
-                if (a ~ /^(\$HOME|\$\{HOME\}|~)?\/[A-Za-z0-9._\/+-]+$/) printf "source\t%s:%d\t%s\n", f, FNR, a
+                if (a ~ /^\/(dev|proc|sys)\//) hit("unscanned", "a . or source of a device or /proc file")
+                else if (a ~ /^(\$HOME|\$\{HOME\}|~)?\/[A-Za-z0-9._\/+-]+$/) printf "source\t%s:%d\t%s\n", f, FNR, a
                 else hit("unscanned", "a . or source of a path built at run time")
             }
         }' "$f")
@@ -365,8 +402,9 @@ rc_scan_verdict() {
     return 0
 }
 # rc_resolves HOMEDIR: the second check, measured. Real bash shells start from HOMEDIR's files, interactive, login, and
-# both (and non-interactive with BASH_ENV when the caller has one), twice: in a bare environment, and in the caller's own
-# (its conditions: SSH_AUTH_SOCK, DISPLAY, ...), each time with a decoy bw first on PATH. In every shell `command -v bw`
+# both (and non-interactive with BASH_ENV when the caller has one), in a bare environment and in the caller's own (its
+# conditions: SSH_AUTH_SOCK, DISPLAY, ...), each with stdin from /dev/null and again under a real pty (a terminal: [ -t 0 ]
+# is true), each time with a decoy bw first on PATH. In every shell `command -v bw`
 # must name HOMEDIR/.local/bin/bw or $LOCAL_BIN/bw, and bash must be untouched: no RETURN, DEBUG or ERR trap, no
 # extdebug or functrace, the builtins the block uses still builtins. Only `command -v`: nothing it finds is run. A shell
 # that prints no answer (it exits, execs, fails or hangs before the command) fails too. Prints why and returns 1 on the
@@ -380,22 +418,45 @@ rc_resolves() (
     mkdir "$w/decoy" && printf '#!/bin/sh\nexit 97\n' > "$w/decoy/bw" && chmod 755 "$w/decoy/bw" || exit 1
     me="$(id -un)"
     probe='r="$(command -v bw)"; s=ok
-[ -z "$(trap -p RETURN DEBUG ERR)" ] || s="a RETURN, DEBUG or ERR trap is set"
+case "$(trap -p RETURN DEBUG ERR)" in *"trap -- '\''"*) s="a RETURN, DEBUG or ERR trap is set" ;; esac
 shopt -q extdebug && s="extdebug is on"
 case $- in *T*) s="functrace is on" ;; esac
 for b in return builtin unalias unset hash export command exit; do [ "$(type -t "$b")" = builtin ] || s="$b is not the builtin"; done
 printf "\nvault-gate-resolved:%s\nvault-gate-state:%s\n" "$r" "$s"'
+    # a terminal: the shell runs under a new pty that is its controlling terminal ([ -t 0 ] is true there, as in a
+    # terminal window); python3's pty module, by absolute path, -I
+    pty_py='import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+out = bytearray()
+while True:
+    try:
+        b = os.read(fd, 65536)
+    except OSError:
+        break
+    if not b:
+        break
+    out += b
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf-8", "replace").replace("\r", ""))'
     for envkind in bare caller; do
+      for tty in none pty; do
         for shape in -ic -lc -lic ${BASH_ENV:+bash-env}; do
             if [ "$shape" = bash-env ]; then flag=-c; label="bash -c with BASH_ENV=$BASH_ENV"
             else flag="$shape"; label="bash $shape"; fi
             if [ "$envkind" = bare ]; then
                 extra=(); [ "$shape" != bash-env ] || extra=("BASH_ENV=$BASH_ENV")
-                out="$(cd / && "$to" -k 2 20 env -i HOME="$home" USER="$me" LOGNAME="$me" TERM=dumb PATH="$w/decoy:/usr/bin:/bin" \
-                    "${extra[@]}" "$sh" "$flag" "$probe" </dev/null 2>/dev/null)" || true
+                cmd=(/usr/bin/env -i HOME="$home" USER="$me" LOGNAME="$me" TERM=dumb PATH="$w/decoy:/usr/bin:/bin" "${extra[@]}" "$sh" "$flag" "$probe")
             else
                 label="$label (your environment)"
-                out="$(cd / && "$to" -k 2 20 env HOME="$home" PATH="$w/decoy:$PATH" "$sh" "$flag" "$probe" </dev/null 2>/dev/null)" || true
+                cmd=(/usr/bin/env HOME="$home" PATH="$w/decoy:$PATH" "$sh" "$flag" "$probe")
+            fi
+            if [ "$tty" = pty ]; then
+                label="$label, a terminal on stdin"
+                out="$(cd / && "$to" -k 2 20 /usr/bin/python3 -I -c "$pty_py" "${cmd[@]}" </dev/null 2>/dev/null)" || true
+            else
+                out="$(cd / && "$to" -k 2 20 "${cmd[@]}" </dev/null 2>/dev/null)" || true
             fi
             got="$(sed -n 's/^vault-gate-resolved://p' <<<"$out" | tail -n 1)"
             state="$(sed -n 's/^vault-gate-state://p' <<<"$out" | tail -n 1)"
@@ -406,6 +467,7 @@ printf "\nvault-gate-resolved:%s\nvault-gate-state:%s\n" "$r" "$s"'
             esac
             [ "$state" = ok ] || { echo "$label (starting from $home's files): ${state:-no state}, which the PATH block cannot be proven to survive"; exit 1; }
         done
+      done
     done
 )
 # rc_farm DIR: a throwaway HOME for rc_resolves before anything is written: the rc files as install would write them;
@@ -430,6 +492,149 @@ rc_farm() {
     done
     printf '#!/bin/sh\nexit 97\n' > "$d/.local/bin/bw"; chmod 755 "$d/.local/bin/bw"
     for e in "${RC_FILES[@]}"; do rc_wanted "$e" > "$d/${e##*/}"; done
+}
+# settings_verdict check|install: the settings Claude Code merges, judged; good/wrong lines, drift=1 on any wrong. --check
+# and install run the same verdict: install before it writes anything, counting the registration it is about to make.
+settings_verdict() {
+    # The settings Claude Code merges, by scope (Claude Code 2.1.357):
+    #   user     ~/.claude/settings.json: read whatever folder Claude Code starts in. A hook here protects every session.
+    #   managed  /etc/claude-code/managed-settings.json and managed-settings.d/*.json: its hooks run even under a
+    #            disableAllHooks set anywhere else; its own disableAllHooks stops everything.
+    #   project  <folder>/.claude/settings.json and settings.local.json of the folder Claude Code starts in. --check reads
+    #            the current folder and each folder above it (~/.claude/settings.local.json is one: sessions started in
+    #            $HOME read it). A hook there adds; it never protects alone. A disableAllHooks there turns off every hook
+    #            but managed ones.
+    #   extra    VAULT_GATE_EXTRA_SETTINGS: one more file, read like a project file (it never replaces one).
+    # Only the exact entry install writes ({"type": "command", "command": <install.sh --print-hook [shared]>, "timeout":
+    # HOOK_TIMEOUT}), under the Bash matcher, is good; the installed form also needs both copies it runs verified, the
+    # shared form both links. Any other entry that mentions vault-gate is drift.
+    local how="$1" MANAGED=/etc/claude-code/managed-settings.json scoped d f i e named pinned protects scope from kind m t st form planned removed
+    scoped=("user" "$HOME/.claude/settings.json" "managed" "$MANAGED")
+    for f in /etc/claude-code/managed-settings.d/*.json; do [ ! -e "$f" ] || scoped+=("managed" "$f"); done
+    d="$PWD"
+    while :; do
+        for f in "$d/.claude/settings.json" "$d/.claude/settings.local.json"; do
+            [ "$f" = "$HOME/.claude/settings.json" ] || scoped+=("project" "$f")
+        done
+        [ "$d" != / ] && [ -n "$d" ] || break
+        d="${d%/*}"; [ -n "$d" ] || d=/
+    done
+    [ -z "${VAULT_GATE_EXTRA_SETTINGS:-}" ] || scoped+=("extra" "$VAULT_GATE_EXTRA_SETTINGS")
+    for ((i = 1; i < ${#scoped[@]}; i += 2)); do
+        f="${scoped[i]}"
+        [ ! -e "$f" ] || safe_file "$f" || wrong "$f is not a file of root's or yours that only its owner can write"
+    done
+    # install: the registration it is about to make counts as made (the user file's vault-gate hooks under Bash are the
+    # ones it replaces); everything else is judged as --check judges it
+    planned=""; [ "$how" != install ] || [ -n "${VAULT_GATE_NO_HOOK:-}" ] || planned="$HOME/.claude/settings.json"
+    # install takes every vault-gate hook out of a plain ~/.claude/settings.local.json (step 5), so those are not judged
+    removed=""; [ "$how" != install ] || [ -L "$LOCAL_SETTINGS" ] || removed="$LOCAL_SETTINGS"
+    named="$(python3 -I - "$HOME" "$HOOK_INSTALLED" "$HOOK_SHARED" "$HOOK_TIMEOUT" "$planned" "$removed" "${scoped[@]}" <<'PYEOF'
+import json, os, re, sys
+
+home, want_installed, want_shared, timeout, planned, removed = sys.argv[1:7]
+rest = sys.argv[7:]
+if planned:
+    print(f"user\t{planned}\tinstalled\tBash\tplanned")
+want_entry = lambda command: {"type": "command", "command": command, "timeout": int(timeout)}
+def clean(x):
+    return re.sub(r"[\t\n\r]", " ", str(x))
+seen = set()
+for scope, path in zip(rest[0::2], rest[1::2]):
+    if path in seen or not os.path.lexists(path):
+        continue
+    seen.add(path)
+    out = lambda kind, matcher="-", detail="-": print(f"{scope}\t{path}\t{kind}\t{clean(matcher)}\t{clean(detail)}")
+    try:
+        with open(path) as f:
+            s = json.load(f)
+        for key in ("disableAllHooks",) + (("allowManagedHooksOnly",) if scope == "managed" else ()):
+            if key in s and s[key] is not False:
+                out("disabled", "-", key)
+        entries = s.get("hooks", {}).get("PreToolUse", [])
+        pairs = [(e.get("matcher", ""), h) for e in entries for h in e.get("hooks", [])]
+        [h.get("command", "") for _, h in pairs]
+    except (OSError, ValueError, AttributeError, TypeError):
+        out("unreadable")
+        continue
+    for matcher, h in pairs:
+        command = h.get("command", "")
+        if not isinstance(command, str) or "vault-gate" not in command:
+            continue
+        if path == planned and matcher == "Bash":
+            continue   # the registration replaces it
+        if removed and path == removed:
+            continue   # install takes it out
+        if command in (want_installed, want_shared):
+            if h == want_entry(command):
+                out("installed" if command == want_installed else "shared", matcher)
+            else:
+                out("entry", matcher, json.dumps({k: v for k, v in h.items() if k != "command"}, sort_keys=True))
+            continue
+        found = [t for t in re.findall(r"""[^\s"'=;|&()<>]+""", command)
+                 if "/" in t and ("/vault-gate/" in t or re.fullmatch(r"vault-[a-z-]+\.(sh|py)", t.rsplit("/", 1)[1]))]
+        for t in found or ["(no path)"]:
+            out("other", matcher, re.sub(r"^(\$\{HOME\}|\$HOME|~)(?=/)", lambda m: home, t))
+PYEOF
+)" || named=""
+    # hook_state KIND MATCHER: ok | pending | why it is not
+    hook_state() {
+        if [ "$2" != Bash ]; then echo "the vault-gate command under matcher '$2', not Bash: it never runs for a Bash call"
+        elif [ "$how" = install ]; then echo ok   # the copies it runs are written and hash-checked by this install
+        elif [ "$1" = shared ]; then
+            if [ "${LINKED[vault-gate.sh]:-}" = ok ] && [ "${LINKED[vault-gate-match.py]:-}" = ok ]; then echo ok
+            elif [ -n "${LINKED[vault-gate.sh]:-}" ] && [ -n "${LINKED[vault-gate-match.py]:-}" ]; then echo pending
+            else echo "runs $CLAUDE_SCRIPTS/vault-gate.sh and vault-gate-match.py, and those links are not both good (above)"; fi
+        elif [ "${VERIFIED[vault-gate.sh]:-}" = 1 ] && [ "${VERIFIED[vault-gate-match.py]:-}" = 1 ]; then echo ok
+        else echo "runs $INSTALL_DIR/vault-gate.sh and vault-gate-match.py, which did not both pass their checks"; fi
+    }
+    pinned=0; protects=0
+    while IFS=$'\t' read -r scope from kind m t; do
+        case "$kind" in installed|shared) ;; *) continue ;; esac
+        st="$(hook_state "$kind" "$m")"
+        if [ "$st" = ok ] || [ "$st" = pending ]; then
+            case "$scope" in user) protects=1 ;; managed) protects=1; [ "$st" != ok ] || pinned=1 ;; esac
+        fi
+    done <<<"$named"
+    while IFS=$'\t' read -r scope from kind m t; do
+        [ -n "$scope" ] || continue
+        case "$kind" in
+            unreadable) wrong "$from ($scope settings) cannot be read" ;;
+            disabled)
+                if [ "$scope" = managed ] && [ "$t" = disableAllHooks ]; then wrong "$from sets disableAllHooks: managed, so no hook runs at all, the gate included"
+                elif [ "$pinned" = 1 ]; then good "$from ($scope) sets $t, and the hook in managed settings runs regardless"
+                elif [ "$t" = allowManagedHooksOnly ]; then wrong "$from sets allowManagedHooksOnly, and managed settings carry no good vault-gate hook: the gate never runs"
+                else wrong "$from ($scope settings) sets $t: Claude Code started there runs no hook but managed ones, so the gate never runs (a hook in managed settings would survive it)"; fi ;;
+            other) wrong "hook in $from names $t, and is not the command install.sh writes (install.sh --print-hook)" ;;
+            entry) wrong "hook in $from has the command install.sh writes, but its entry is $t, not {\"type\": \"command\", \"timeout\": $HOOK_TIMEOUT} (a prompt or async hook, or a short timeout, does not block)" ;;
+            installed|shared)
+                st="$(hook_state "$kind" "$m")"
+                form="the command install.sh writes"; [ "$kind" = installed ] || form="$form, shared-links form"
+                case "$st" in
+                    ok) if [ "$how" = install ] && { [ "$scope" = user ] || [ "$scope" = managed ]; }; then good "hook in $from ($scope): $form, under Bash (--check verifies what it runs)"
+                        elif [ "$scope" = user ] || [ "$scope" = managed ]; then good "hook in $from ($scope): $form, under Bash, running verified copies"
+                        else good "hook in $from ($scope): $form, under Bash; it adds to the user or managed one, and never protects alone"; fi ;;
+                    pending) echo "PENDING hook in $from ($scope): $form, its links still on HEAD's files in the checkout" ;;
+                    *) wrong "hook in $from: $st" ;;
+                esac ;;
+        esac
+    done <<<"$(sort -u <<<"$named")"
+    # at least one hook that protects every session: in the user settings or the managed ones
+    if [ "$protects" = 1 ]; then :
+    elif [ "$how" = install ] && [ -n "${VAULT_GATE_NO_HOOK:-}" ]; then
+        echo "  NOTE  no hook as install.sh writes it in $HOME/.claude/settings.json or managed settings yet: VAULT_GATE_NO_HOOK leaves it to the shared settings' own repo, and install.sh --check reports DRIFT until it is there"
+    else wrong "no hook as install.sh writes it, under Bash, in $HOME/.claude/settings.json or managed settings (a project's .claude/settings*.json, $HOME's settings.local.json among them, only covers sessions started there)"; fi
+    # The hook's own shell: Claude Code starts it with its environment, and a bash reads these before the first line
+    while IFS= read -r -d '' e; do
+        case "${e%%=*}" in
+            BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_FUNC_*) wrong "${e%%=*} is set here: if Claude Code runs its hooks in bash with this environment, it runs before the hook's first line (unset it, or export no function)" ;;
+        esac
+    done < <(env -0 2>/dev/null)
+    # What --check cannot see, said rather than passed over
+    if [ "$pinned" = 1 ]; then echo "NOT COVERED  the settings of folders other than $PWD and those above it: a disableAllHooks there is beaten by the managed hook"
+    else echo "NOT COVERED  the settings of folders other than $PWD and those above it: a .claude/settings*.json there with disableAllHooks turns the hook off for sessions started there (only a hook in managed settings survives that; run --check from that folder to read it)"; fi
+    echo "NOT COVERED  how Claude Code itself is started: --settings, --safe-mode, --bare, CLAUDE_CONFIG_DIR and the environment it hands its hooks, a workspace not yet trusted"
+    echo "NOT COVERED  rc code that changes bash itself from inside eval or a file read through a path built at run time (refused unless VAULT_GATE_RC_UNSCANNED_OK; the block takes traps, functrace, extdebug and builtin-named functions back at run time, but not a DEBUG trap with extdebug, nor a function named exit when POSIXLY_CORRECT is read-only; the measured shells look for those)"
 }
 # --- --check: one line per thing, nothing written, nothing that is hashed is run -------------------------------------
 if [ "$MODE" = check ]; then
@@ -534,129 +739,7 @@ if [ "$MODE" = check ]; then
         elif [ "$SHARED" = shared ] && from_checkout "$to" "$src"; then wrong "$l links to $to in the checkout, which is not HEAD's $src"
         else wrong "$l does not link to the installed copy (${to:-not a link})"; fi
     done
-    # The settings Claude Code merges, by scope (Claude Code 2.1.357):
-    #   user     ~/.claude/settings.json: read whatever folder Claude Code starts in. A hook here protects every session.
-    #   managed  /etc/claude-code/managed-settings.json and managed-settings.d/*.json: its hooks run even under a
-    #            disableAllHooks set anywhere else; its own disableAllHooks stops everything.
-    #   project  <folder>/.claude/settings.json and settings.local.json of the folder Claude Code starts in. --check reads
-    #            the current folder and each folder above it (~/.claude/settings.local.json is one: sessions started in
-    #            $HOME read it). A hook there adds; it never protects alone. A disableAllHooks there turns off every hook
-    #            but managed ones.
-    #   extra    VAULT_GATE_EXTRA_SETTINGS: one more file, read like a project file (it never replaces one).
-    # Only the exact entry install writes ({"type": "command", "command": <install.sh --print-hook [shared]>, "timeout":
-    # HOOK_TIMEOUT}), under the Bash matcher, is good; the installed form also needs both copies it runs verified, the
-    # shared form both links. Any other entry that mentions vault-gate is drift.
-    MANAGED=/etc/claude-code/managed-settings.json
-    scoped=("user" "$HOME/.claude/settings.json" "managed" "$MANAGED")
-    for f in /etc/claude-code/managed-settings.d/*.json; do [ ! -e "$f" ] || scoped+=("managed" "$f"); done
-    d="$PWD"
-    while :; do
-        for f in "$d/.claude/settings.json" "$d/.claude/settings.local.json"; do
-            [ "$f" = "$HOME/.claude/settings.json" ] || scoped+=("project" "$f")
-        done
-        [ "$d" != / ] && [ -n "$d" ] || break
-        d="${d%/*}"; [ -n "$d" ] || d=/
-    done
-    [ -z "${VAULT_GATE_EXTRA_SETTINGS:-}" ] || scoped+=("extra" "$VAULT_GATE_EXTRA_SETTINGS")
-    for ((i = 1; i < ${#scoped[@]}; i += 2)); do
-        f="${scoped[i]}"
-        [ ! -e "$f" ] || safe_file "$f" || wrong "$f is not a file of root's or yours that only its owner can write"
-    done
-    named="$(python3 -I - "$HOME" "$HOOK_INSTALLED" "$HOOK_SHARED" "$HOOK_TIMEOUT" "${scoped[@]}" <<'PYEOF'
-import json, os, re, sys
-
-home, want_installed, want_shared, timeout = sys.argv[1:5]
-rest = sys.argv[5:]
-want_entry = lambda command: {"type": "command", "command": command, "timeout": int(timeout)}
-def clean(x):
-    return re.sub(r"[\t\n\r]", " ", str(x))
-seen = set()
-for scope, path in zip(rest[0::2], rest[1::2]):
-    if path in seen or not os.path.lexists(path):
-        continue
-    seen.add(path)
-    out = lambda kind, matcher="-", detail="-": print(f"{scope}\t{path}\t{kind}\t{clean(matcher)}\t{clean(detail)}")
-    try:
-        with open(path) as f:
-            s = json.load(f)
-        for key in ("disableAllHooks",) + (("allowManagedHooksOnly",) if scope == "managed" else ()):
-            if key in s and s[key] is not False:
-                out("disabled", "-", key)
-        entries = s.get("hooks", {}).get("PreToolUse", [])
-        pairs = [(e.get("matcher", ""), h) for e in entries for h in e.get("hooks", [])]
-        [h.get("command", "") for _, h in pairs]
-    except (OSError, ValueError, AttributeError, TypeError):
-        out("unreadable")
-        continue
-    for matcher, h in pairs:
-        command = h.get("command", "")
-        if not isinstance(command, str) or "vault-gate" not in command:
-            continue
-        if command in (want_installed, want_shared):
-            if h == want_entry(command):
-                out("installed" if command == want_installed else "shared", matcher)
-            else:
-                out("entry", matcher, json.dumps({k: v for k, v in h.items() if k != "command"}, sort_keys=True))
-            continue
-        found = [t for t in re.findall(r"""[^\s"'=;|&()<>]+""", command)
-                 if "/" in t and ("/vault-gate/" in t or re.fullmatch(r"vault-[a-z-]+\.(sh|py)", t.rsplit("/", 1)[1]))]
-        for t in found or ["(no path)"]:
-            out("other", matcher, re.sub(r"^(\$\{HOME\}|\$HOME|~)(?=/)", lambda m: home, t))
-PYEOF
-)" || named=""
-    # hook_state KIND MATCHER: ok | pending | why it is not
-    hook_state() {
-        if [ "$2" != Bash ]; then echo "the vault-gate command under matcher '$2', not Bash: it never runs for a Bash call"
-        elif [ "$1" = shared ]; then
-            if [ "${LINKED[vault-gate.sh]:-}" = ok ] && [ "${LINKED[vault-gate-match.py]:-}" = ok ]; then echo ok
-            elif [ -n "${LINKED[vault-gate.sh]:-}" ] && [ -n "${LINKED[vault-gate-match.py]:-}" ]; then echo pending
-            else echo "runs $CLAUDE_SCRIPTS/vault-gate.sh and vault-gate-match.py, and those links are not both good (above)"; fi
-        elif [ "${VERIFIED[vault-gate.sh]:-}" = 1 ] && [ "${VERIFIED[vault-gate-match.py]:-}" = 1 ]; then echo ok
-        else echo "runs $INSTALL_DIR/vault-gate.sh and vault-gate-match.py, which did not both pass their checks"; fi
-    }
-    pinned=0; protects=0
-    while IFS=$'\t' read -r scope from kind m t; do
-        case "$kind" in installed|shared) ;; *) continue ;; esac
-        st="$(hook_state "$kind" "$m")"
-        if [ "$st" = ok ] || [ "$st" = pending ]; then
-            case "$scope" in user) protects=1 ;; managed) protects=1; [ "$st" != ok ] || pinned=1 ;; esac
-        fi
-    done <<<"$named"
-    while IFS=$'\t' read -r scope from kind m t; do
-        [ -n "$scope" ] || continue
-        case "$kind" in
-            unreadable) wrong "$from ($scope settings) cannot be read" ;;
-            disabled)
-                if [ "$scope" = managed ] && [ "$t" = disableAllHooks ]; then wrong "$from sets disableAllHooks: managed, so no hook runs at all, the gate included"
-                elif [ "$pinned" = 1 ]; then good "$from ($scope) sets $t, and the hook in managed settings runs regardless"
-                elif [ "$t" = allowManagedHooksOnly ]; then wrong "$from sets allowManagedHooksOnly, and managed settings carry no good vault-gate hook: the gate never runs"
-                else wrong "$from ($scope settings) sets $t: Claude Code started there runs no hook but managed ones, so the gate never runs (a hook in managed settings would survive it)"; fi ;;
-            other) wrong "hook in $from names $t, and is not the command install.sh writes (install.sh --print-hook)" ;;
-            entry) wrong "hook in $from has the command install.sh writes, but its entry is $t, not {\"type\": \"command\", \"timeout\": $HOOK_TIMEOUT} (a prompt or async hook, or a short timeout, does not block)" ;;
-            installed|shared)
-                st="$(hook_state "$kind" "$m")"
-                form="the command install.sh writes"; [ "$kind" = installed ] || form="$form, shared-links form"
-                case "$st" in
-                    ok) if [ "$scope" = user ] || [ "$scope" = managed ]; then good "hook in $from ($scope): $form, under Bash, running verified copies"
-                        else good "hook in $from ($scope): $form, under Bash; it adds to the user or managed one, and never protects alone"; fi ;;
-                    pending) echo "PENDING hook in $from ($scope): $form, its links still on HEAD's files in the checkout" ;;
-                    *) wrong "hook in $from: $st" ;;
-                esac ;;
-        esac
-    done <<<"$(sort -u <<<"$named")"
-    # at least one hook that protects every session: in the user settings or the managed ones
-    [ "$protects" = 1 ] || wrong "no hook as install.sh writes it, under Bash, in $HOME/.claude/settings.json or managed settings (a project's .claude/settings*.json, $HOME's settings.local.json among them, only covers sessions started there)"
-    # The hook's own shell: Claude Code starts it with its environment, and a bash reads these before the first line
-    while IFS= read -r -d '' e; do
-        case "${e%%=*}" in
-            BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_FUNC_*) wrong "${e%%=*} is set here: if Claude Code runs its hooks in bash with this environment, it runs before the hook's first line (unset it, or export no function)" ;;
-        esac
-    done < <(env -0 2>/dev/null)
-    # What --check cannot see, said rather than passed over
-    if [ "$pinned" = 1 ]; then echo "NOT COVERED  the settings of folders other than $PWD and those above it: a disableAllHooks there is beaten by the managed hook"
-    else echo "NOT COVERED  the settings of folders other than $PWD and those above it: a .claude/settings*.json there with disableAllHooks turns the hook off for sessions started there (only a hook in managed settings survives that; run --check from that folder to read it)"; fi
-    echo "NOT COVERED  how Claude Code itself is started: --settings, --safe-mode, --bare, CLAUDE_CONFIG_DIR and the environment it hands its hooks, a workspace not yet trusted"
-    echo "NOT COVERED  rc code that changes bash itself from inside eval or a file read through a path built at run time (refused unless VAULT_GATE_RC_UNSCANNED_OK; the measured shells look for what is left behind)"
+    settings_verdict check
     if [ "${#pending[@]}" -gt 0 ]; then
         echo "PENDING shared links still point into the checkout: rollout pending (${pending[*]})"
     fi
@@ -679,10 +762,10 @@ done
 no_link() { [ ! -L "$1" ] || { echo "  ERROR: $1 is a symlink, and install would write it: nothing installed" >&2; exit 1; }; }
 # a wrapper name that is not ours would be what runs: refused, rather than installing beside it and reporting success
 if [ -e "$LOCAL_BIN/bw" ] || [ -L "$LOCAL_BIN/bw" ]; then
-    LINKED=""
-    [ ! -L "$LOCAL_BIN/bw" ] || LINKED="$(readlink "$LOCAL_BIN/bw")"
-    [ "$LINKED" = "$INSTALLED" ] || from_checkout "$LINKED" bw-wrapper.sh \
-        || { echo "  ERROR: $LOCAL_BIN/bw is not vault-gate's (${LINKED:-a file}): move it away, then run again. nothing installed" >&2; exit 1; }
+    WRAP_TO=""
+    [ ! -L "$LOCAL_BIN/bw" ] || WRAP_TO="$(readlink "$LOCAL_BIN/bw")"
+    [ "$WRAP_TO" = "$INSTALLED" ] || from_checkout "$WRAP_TO" bw-wrapper.sh \
+        || { echo "  ERROR: $LOCAL_BIN/bw is not vault-gate's (${WRAP_TO:-a file}): move it away, then run again. nothing installed" >&2; exit 1; }
 fi
 no_link "$CONFIG_FILE"
 # every script reads it, and the rc and settings files decide what runs: each must be root's or this user's and
@@ -707,6 +790,14 @@ for rcfile in "${RC_FILES[@]}"; do
     fi
     rc_current "$rcfile" || no_link "$rcfile"   # one that needs no change is only read; a missing one is created
 done
+# The settings verdict --check gives, before anything is written and before the rc files are measured: a disableAllHooks, a hook entry that is not install's,
+# an unreadable file, or no hook that every session runs is refused here rather than reported after "Installed"
+declare -A LINKED=() VERIFIED=()
+drift=0
+good() { echo "  ok    $1"; }
+wrong() { echo "  DRIFT $1" >&2; drift=1; }
+settings_verdict install
+if [ "$drift" != 0 ]; then echo "  ERROR: the settings above would keep the gate from running. nothing installed" >&2; exit 1; fi
 # read before anything is written: nothing in the rc files that changes bash itself, nor code that cannot be read into
 if ! why="$(rc_scan_verdict)"; then echo "  ERROR: $why. nothing installed" >&2; exit 1; fi
 [ -z "$why" ] || echo "  $why"
@@ -760,7 +851,6 @@ if [ -z "${VAULT_GATE_NO_HOOK:-}" ] && [ "$(sync_scan "$SETTINGS")" = shared ]; 
     echo "         that folder's own repo, and run install.sh with VAULT_GATE_NO_HOOK=1. nothing installed" >&2
     exit 1
 fi
-
 # 1. Create default config if not present
 chain_safe "$CONFIG_DIR" create
 if [ ! -f "$CONFIG_FILE" ]; then

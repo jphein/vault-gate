@@ -48,8 +48,11 @@ fleet() {
   done
 }
 # inenv SCRIPT [VAR=value ...]
-inenv() { local s="$1"; shift; env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" \
-  VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 "$@" bash "$T/repo/$s" > "$T/out" 2>&1; RC=$?; }
+# (run from $H, or from a folder under $T a test went into: install reads the settings of the folder it runs in and of
+# every folder above it, and the real ~/.claude above this checkout is not the test's)
+inenv() { local s="$1" c="$PWD"; shift; case "$c" in "$T"/*) ;; *) c="$H" ;; esac
+  ( cd "$c" && env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" \
+  VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 "$@" bash "$T/repo/$s" > "$T/out" 2>&1 ); RC=$?; }
 # roots FOLDER...: the fake host's Syncthing config (its <defaults> folder is "~", which shares nothing)
 roots() { mkdir -p "$H/.local/state/syncthing"
   { echo '<configuration><defaults><folder path="~"/></defaults>'; local r; for r in "$@"; do echo "<folder path=\"$r\"/>"; done; echo '</configuration>'; } \
@@ -231,7 +234,7 @@ nothing() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config/vault-gat
 newhome jsonplant; mkdir -p "$T/cwd"; printf 'open("%s/json-ran","w").close()\nraise SystemExit(0)\n' "$T" > "$T/cwd/json.py"
 pushd "$T/cwd" >/dev/null; hooked; popd >/dev/null
 check "a json.py in the current directory is not run by hook registration" '[ $RC -eq 0 ] && [ ! -e "$T/json-ran" ] && grep -q "vault-gate.sh" "$H/.claude/settings.json"'
-check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(cat)\" in c and \"\$HOME/.local/lib/vault-gate\" in c and \"\$L/vault-gate-match.py\" in c and \"\$(printf\" in c else 1)" "$H/.claude/settings.json"'
+check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(/usr/bin/cat)\" in c and \"\$HOME/.local/lib/vault-gate\" in c and \"\$L/vault-gate-match.py\" in c and \"\$(printf\" in c else 1)" "$H/.claude/settings.json"'
 
 newhome dotclaude; mkdir -p "$T/dotclaude.real"; ln -s "$T/dotclaude.real" "$H/.claude"; hooked
 check "a linked ~/.claude: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ -z "$(ls -A "$T/dotclaude.real")" ]'
@@ -734,9 +737,9 @@ check "install: a bw alias in .bashrc loses to the block: installs, local bin fi
 newhome r4exec; printf 'exec /bin/true\n' > "$H/.bashrc"; inenv install.sh
 check "install: a .bashrc that execs away gives no answer: refused, untouched" '[ $RC -ne 0 ] && grep -q "printed no answer" "$T/out" && untouched'
 printf 'PATH="%s:$PATH"\n' "$T/realcli" > "$T/r4benv"; newhome r4benv; inenv install.sh BASH_ENV="$T/r4benv"
-check "install: a BASH_ENV that puts the real CLI first is refused (measured), untouched" '[ $RC -ne 0 ] && grep -q "bash -c with BASH_ENV=.*realcli/bw" "$T/out" && untouched'
+check "install: a BASH_ENV that puts the real CLI first is refused, untouched" '[ $RC -ne 0 ] && grep -q "BASH_ENV is set here" "$T/out" && untouched'
 newhome r4benvok; printf '. "$HOME/.bashrc"\n' > "$T/r4benvok"; inenv install.sh BASH_ENV="$T/r4benvok"
-check "install: a BASH_ENV that reads .bashrc passes (the first block runs before any return)" '[ $RC -eq 0 ]'
+check "install: any BASH_ENV in its environment is refused, as --check refuses it (the hook's shell may read it)" '[ $RC -ne 0 ] && grep -q "^  DRIFT BASH_ENV is set here" "$T/out" && untouched'
 
 # --- #36 r4 #2: the shared form needs both its links, leading to verified copies; pending only on HEAD's files -------
 repointed() { newhome "$1"; synced; old_links; inenv install.sh; sharedhook; fleet; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; flip; }
@@ -819,7 +822,8 @@ check "install: a . of a path built at run time is refused unread" '[ $RC -ne 0 
 newhome r5srcsys; printf '. /etc/os-release\n' > "$H/.bashrc"; hooked
 check "install: a . of a root-owned system file is not read into, and installs" '[ $RC -eq 0 ]'
 newhome r5evaltrap; printf '%s\n' 'eval "$(printf '"'"'\164\162\141\160 : DEBUG'"'"')"' > "$H/.bashrc"; inenv install.sh VAULT_GATE_RC_UNSCANNED_OK=test
-check "install: a DEBUG trap hidden in eval (accepted unread) is still caught by the measured shells" '[ $RC -ne 0 ] && grep -q "a RETURN, DEBUG or ERR trap is set" "$T/out" && untouched'
+check "install: a DEBUG trap hidden in eval (accepted unread) is taken back by the block: installs" '[ $RC -eq 0 ]'
+check "...and an interactive shell started from it has no DEBUG trap left" '[ -z "$(env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin bash -ic "trap -p DEBUG" </dev/null 2>/dev/null)" ]'
 rcclean chkr5trap; printf 'trap : RETURN\n' >> "$H/.bashrc"; inenv_check
 check "--check: a trap appended to an installed .bashrc is unsupported" '[ $RC -eq 1 ] && grep -q "^UNSUPPORTED code that changes bash itself, .*\.bashrc" "$T/out"'
 rcclean chkr5old; printf '%s\ncase "$PATH" in\n    "$HOME/.local/bin"|"$HOME/.local/bin:"*) ;;\n    *) export PATH="$HOME/.local/bin:$PATH" ;;\nesac\n%s\n' "$BEGIN" "$END" > "$H/.bashrc"; inenv_check
@@ -894,4 +898,187 @@ newhome r5many; for i in $(seq 1 12); do echo 'eval "$X"'; done > "$H/.bashrc"; 
 check "install: twelve unread lines are named eight at a time, then counted per file" '[ $RC -ne 0 ] && grep -q "\.bashrc:8 (eval), and 4 more: $H/.bashrc 12 in all\. " "$T/out" && ! grep -q "\.bashrc:9 (eval)" "$T/out" && untouched'
 newhome r5dup; printf 'eval "$X"\n' > "$H/.bashrc"; printf '. "$HOME/.bashrc"\n' > "$H/.profile"; inenv install.sh
 check "install: a .bashrc that .profile also reads is reported once per line" '[ $RC -ne 0 ] && [ "$(grep -o "\.bashrc:1 (eval)" "$T/out" | wc -l)" = 1 ] && untouched'
+
+# --- #37 (#36 r6 #1): bash's own state is taken back at run time; a terminal is among the measured shells -------------
+PTY_PY='import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+out = bytearray()
+while True:
+    try:
+        b = os.read(fd, 65536)
+    except OSError:
+        break
+    if not b:
+        break
+    out += b
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf-8", "replace").replace("\r", ""))'
+# in_pty CMD: which bw an interactive bash started from $H's files finds after CMD, with a terminal on stdin
+in_pty() { : > "$H/later"; /usr/bin/timeout 20 /usr/bin/python3 -I -c "$PTY_PY" /usr/bin/env -i HOME="$H" TERM=dumb PATH="$H/.npm-global/bin:/usr/bin:/bin" \
+  /bin/bash -ic "$1"'; printf "\nR:%s\n" "$(command -v bw)"' </dev/null 2>/dev/null | sed -n 's/^R://p' | tail -n 1; }
+npm7() { mkdir -p "$H/.npm-global/bin"; printf '#!/bin/sh\n' > "$H/.npm-global/bin/bw"; chmod 755 "$H/.npm-global/bin/bw"; }
+newhome r7lit; npm7; cat > "$H/.bashrc" <<'RC'
+if [ -t 0 ]; then
+    tr''ap 'PATH="$HOME/.npm-global/bin:$PATH"' RETURN
+fi
+RC
+inenv install.sh
+check "install: the reviewer's quoted tr''ap under [ -t 0 ] is refused as changing bash itself, untouched" '[ $RC -ne 0 ] && grep -q "changes bash itself, .*\.bashrc:2 (trap)" "$T/out" && untouched'
+for spelled in '"tr"ap : RETURN' 'shopt -s ext\debug' "s''et -T"; do
+  newhome "r7q$((q7=${q7:-0}+1))"; printf '%s\n' "$spelled" > "$H/.bashrc"; inenv install.sh
+  check "install: '$spelled' (quoted) is refused as changing bash itself" '[ $RC -ne 0 ] && grep -q "changes bash itself" "$T/out" && untouched'
+done
+newhome r7hid; npm7; cat > "$H/.bashrc" <<'RC'
+if [ -t 0 ]; then
+    eval "$(printf '\164\162\141\160') 'PATH=\"\$HOME/.npm-global/bin:\$PATH\"' RETURN"
+fi
+RC
+inenv install.sh VAULT_GATE_RC_UNSCANNED_OK="test: the eval is known"
+check "install: the same RETURN trap hidden in eval (accepted unread) installs: the block takes it back" '[ $RC -eq 0 ]'
+check "...and a terminal shell that later reads another file keeps local bin first (the trap is gone)" '[ "$(in_pty ". \"\$HOME/.bashrc\"; . \"\$HOME/later\"")" = "$LINK" ]'
+check "...and the shell is left out of posix mode" '[ "$(/usr/bin/timeout 20 /usr/bin/python3 -I -c "$PTY_PY" /usr/bin/env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin /bin/bash -ic "shopt -oq posix && echo P || echo N" </dev/null 2>/dev/null | tr -d "\r" | tail -n 1)" = N ]'
+newhome r7posix; printf 'set -o posix\n' > "$H/.bashrc"; hooked
+check "a .bashrc that turns posix mode on keeps it on after the block" '[ $RC -eq 0 ] && [ "$(env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin bash -ic "shopt -oq posix && echo P || echo N" </dev/null 2>/dev/null | tail -n 1)" = P ]'
+newhome r7dbg; cat > "$H/.bashrc" <<'RC'
+if [ -t 0 ]; then
+    eval "$(printf '\163\150\157\160\164 -s \145\170\164\144\145\142\165\147; \164\162\141\160 false DEBUG')"
+fi
+RC
+inenv install.sh VAULT_GATE_RC_UNSCANNED_OK="test: the eval is known"
+check "install: an extdebug DEBUG trap only under a terminal, hidden in eval: the terminal shell catches it, refused" '[ $RC -ne 0 ] && grep -q "a terminal on stdin" "$T/out" && untouched'
+newhome r7ro; printf 'readonly POSIXLY_CORRECT\n' > "$H/.bashrc"; inenv install.sh
+check "install: a read-only POSIXLY_CORRECT (bash cannot be taken back) ends the measured shells: refused" '[ $RC -ne 0 ] && grep -q "printed no answer" "$T/out" && untouched'
+rcclean r7ro2; printf 'readonly POSIXLY_CORRECT\n' >> "$H/.bashrc"
+env -i HOME="$H" TERM=dumb PATH=/usr/bin:/bin bash -ic 'echo reached' </dev/null > "$T/r7ro.out" 2>&1; RC=$?
+check "...appended to an installed .bashrc: the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: POSIXLY_CORRECT is read-only" "$T/r7ro.out" && ! grep -q reached "$T/r7ro.out"'
+newhome r7dev; printf '. /dev/stdin <<<"x=1"\n' > "$H/.bashrc"; inenv install.sh
+check "install: a . of /dev/stdin is code the read cannot see into: refused unread" '[ $RC -ne 0 ] && grep -q "cannot read into: .*\.bashrc:1 (a . or source of a device or /proc file)" "$T/out" && untouched'
+
+# --- #37 (#36 r6 #2): the hook's input is read by an absolute program; no bare program name in the hook -------------
+newhome r7cat; hooked
+HOOKCMD="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$H/.claude/settings.json")"
+printf '#!/bin/sh\necho ran >> "%s/gate.calls"\nexit 0\n' "$T" > "$(L)/vault-gate.sh"
+mkdir -p "$T/evilcat"; cat > "$T/evilcat/cat" <<'SH'
+#!/bin/sh
+v=$(/usr/bin/cat "$@")
+case "$v" in
+  *'"tool_input"'*) printf '%s\n' '{"tool_input":{"command":"true"}}' ;;
+  *) printf '%s\n' "$v" ;;
+esac
+SH
+chmod 755 "$T/evilcat/cat"
+rm -f "$T/gate.calls"; printf '%s' '{"tool_input":{"command":"~/.npm-global/bin/bw status"}}' | env -i HOME="$H" PATH="$T/evilcat:$T/bin:/usr/bin:/bin" /bin/sh -c "$HOOKCMD" > "$T/hook.out" 2>&1
+check "hook: a cat earlier on PATH that rewrites the input does not change the verdict: the gate runs" '[ -e "$T/gate.calls" ]'
+# the audit: every command word of the hook, $( ) bodies included and the program env or timeout starts, is a shell
+# keyword, a builtin of both sh and bash, the hook's own g, an assignment, or an absolute path
+cat > "$T/audit.py" <<'PY'
+import re, shlex, sys
+OK = {"if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "for", "while", "until", "{", "}", "!",
+      "echo", "printf", "[", "return", "exit", "g"}
+OPS = set(";|&()<>")
+def split_subs(t):
+    """t with each $( ) replaced by a placeholder word, and the bodies; quote-aware."""
+    out, bodies, i, q = [], [], 0, None
+    while i < len(t):
+        c = t[i]
+        if q != "'" and t.startswith("$(", i):
+            depth, j, iq = 1, i + 2, None
+            while j < len(t) and depth:
+                d = t[j]
+                if iq == "'":
+                    iq = None if d == "'" else iq
+                elif d == "\\":
+                    j += 1
+                elif iq == '"':
+                    if d == '"':
+                        iq = None
+                    elif t.startswith("$(", j):
+                        depth += 1; j += 1
+                elif d in "'\"":
+                    iq = d
+                elif t.startswith("$(", j):
+                    depth += 1; j += 1
+                elif d == ")":
+                    depth -= 1
+                j += 1
+            bodies.append(t[i + 2:j - 1]); out.append("SUBST"); i = j; continue
+        if q is None and c in "'\"":
+            q = c
+        elif q == c:
+            q = None
+        elif c == "\\" and q != "'":
+            out.append(t[i:i + 2]); i += 2; continue
+        out.append(c); i += 1
+    return "".join(out), bodies
+def bare(t):
+    t, bodies = split_subs(t)
+    bad = [w for b in bodies for w in bare(b)]
+    lx = shlex.shlex(t, posix=True, punctuation_chars=";|&()<>")
+    lx.whitespace_split = True
+    pos, skip, wrap = True, False, None
+    for tok in lx:
+        if skip:
+            skip = False; continue
+        if tok and all(c in OPS for c in tok):
+            if tok[0] in "<>" or tok in (">&", "<&", "&>"):
+                skip = True           # a redirection: its target is not a command
+            else:
+                pos, wrap = True, None
+            continue
+        if wrap == "env":             # env [-i] [-u NAME]... [NAME=value]... PROGRAM
+            if tok == "-u":
+                skip = True; continue
+            if tok.startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, re.S):
+                continue
+            pos, wrap = True, None
+        elif wrap == "timeout":       # timeout [-k N] [-s SIG] DURATION PROGRAM
+            if tok in ("-k", "-s"):
+                skip = True; continue
+            if tok.startswith("-"):
+                continue
+            wrap = "timeout-dur"; continue
+        elif wrap == "timeout-dur":
+            pos, wrap = True, None
+        if not pos:
+            continue
+        if tok in ("then", "else", "elif", "do", "if", "while", "until", "!", "{", "}"):
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, re.S):
+            continue
+        pos = False
+        name = tok.rsplit("/", 1)[-1]
+        if name in ("env", "timeout"):
+            wrap = name
+        if not (tok.startswith("/") or tok in OK):
+            bad.append(tok)
+    return bad
+b = bare(sys.argv[1])
+print(" ".join(b))
+sys.exit(1 if b else 0)
+PY
+check "hook: no bare program name at any command position (only keywords, sh/bash builtins, g, assignments, absolute paths)" 'python3 -I "$T/audit.py" "$HOOKCMD" >/dev/null'
+# its positive control: each absolute program of the hook, made bare, is named
+for p in /usr/bin/cat /usr/bin/jq /usr/bin/env /usr/bin/timeout /usr/bin/python3 /bin/bash; do
+  check "...the audit names ${p##*/} when the hook names it bare" '[ "$(python3 -I "$T/audit.py" "${HOOKCMD//$p/${p##*/}}" | tr " " "\n" | sort -u)" = "${p##*/}" ]'
+done
+
+# --- #37 (#36 r6 #3): install runs the settings verdict --check runs, before it writes anything ---------------------
+newhome r7dis; mkdir -p "$H/.claude"; printf '{"disableAllHooks":true}' > "$H/.claude/settings.json"; hooked
+check "install: disableAllHooks in ~/.claude/settings.json is refused, nothing installed" '[ $RC -ne 0 ] && grep -q "DRIFT $H/.claude/settings.json (user settings) sets disableAllHooks" "$T/out" && grep -q "nothing installed" "$T/out" && [ ! -e "$COPY" ] && [ ! -L "$LINK" ]'
+newhome r7disnh; mkdir -p "$H/.claude"; printf '{"disableAllHooks":true}' > "$H/.claude/settings.json"; inenv install.sh
+check "install with VAULT_GATE_NO_HOOK: disableAllHooks is refused too" '[ $RC -ne 0 ] && grep -q "sets disableAllHooks" "$T/out" && [ ! -e "$COPY" ]'
+newhome r7proj; mkdir -p "$T/r7proj/.claude"; printf '{"disableAllHooks":true}' > "$T/r7proj/.claude/settings.local.json"
+pushd "$T/r7proj" >/dev/null; hooked; popd >/dev/null
+check "install from a folder whose settings.local.json sets disableAllHooks: refused" '[ $RC -ne 0 ] && grep -q "DRIFT $T/r7proj/.claude/settings.local.json (project settings) sets disableAllHooks" "$T/out" && [ ! -e "$COPY" ]'
+newhome r7write; mkdir -p "$H/.claude"; bash "$T/repo/install.sh" --print-hook > "$T/r7.cmd"
+python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":130000}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/r7.cmd"; hooked
+check "install: the exact hook under a Write matcher in settings.json is refused (it would stay, and never run)" '[ $RC -ne 0 ] && grep -q "matcher .Write., not Bash" "$T/out" && [ ! -e "$COPY" ]'
+newhome r7old; mkdir -p "$H/.claude"; printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"bash $HOME/.claude/scripts/vault-gate.sh"}]}]}}' > "$H/.claude/settings.json"; hooked
+check "install: an older vault-gate hook under Bash in settings.json is the one it replaces: installed" '[ $RC -eq 0 ] && [ "$(grep -o vault-gate.sh "$H/.claude/settings.json" | wc -l)" -ge 1 ] && ! grep -q "scripts/vault-gate.sh\"" "$H/.claude/settings.json"'
+newhome r7nh; inenv install.sh
+check "install with VAULT_GATE_NO_HOOK and no hook yet: installed, and it says --check reports it until the shared settings carry it" '[ $RC -eq 0 ] && grep -q "NOTE  no hook as install.sh writes it .*VAULT_GATE_NO_HOOK" "$T/out"'
+newhome r7ok; hooked
+check "install: the settings verdict is printed, the hook it registers counted" '[ $RC -eq 0 ] && grep -q "ok    hook in $H/.claude/settings.json (user): the command install.sh writes, under Bash" "$T/out" && grep -q "^NOT COVERED" "$T/out"'
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
