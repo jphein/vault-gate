@@ -41,7 +41,7 @@ chain_safe() {
 
 echo ">>> Uninstalling vault-gate..."
 # every directory something is removed from or written in, checked before the first change
-for dir in "$HOME" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$RUNTIME_DIR"; do
+for dir in "$HOME" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$HOME/.local/share/vault-gate/bin" "$RUNTIME_DIR"; do
     chain_safe "$dir" || { echo "  nothing removed" >&2; exit 1; }
 done
 
@@ -51,7 +51,7 @@ for script in "${HELPERS[@]}"; do
     target="$CLAUDE_SCRIPTS/$script"
     linked=""
     [ ! -L "$target" ] || linked="$(readlink "$target")"
-    if [ -n "$linked" ] && { [ "$linked" = "$INSTALL_DIR/$script" ] || [ "$linked" = "$REPO_ROOT/$script" ]; }; then
+    if [ -n "$linked" ] && { [ "$linked" = "$INSTALL_DIR/$script" ] || [ "$linked" = "$REPO_ROOT/$script" ] || [ "$linked" = "$HOME/Projects/vault-gate/$script" ]; }; then
         rm -f "$target"
         echo "  rm $target"
     elif [ -e "$target" ] || [ -L "$target" ]; then
@@ -65,12 +65,19 @@ WRAPPER_TARGET="$LOCAL_BIN/bw"
 WRAPPER_SRC="$REPO_ROOT/bw-wrapper.sh"
 LINKED=""
 [ ! -L "$WRAPPER_TARGET" ] || LINKED="$(readlink "$WRAPPER_TARGET")"
-if [ -n "$LINKED" ] && { [ "$LINKED" = "$INSTALL_DIR/bw" ] || [ "$LINKED" = "$WRAPPER_SRC" ] || [ "$LINKED" = "$(realpath -m "$WRAPPER_SRC")" ]; }; then
+if [ -n "$LINKED" ] && { [ "$LINKED" = "$INSTALL_DIR/bw" ] || [ "$LINKED" = "$WRAPPER_SRC" ] || [ "$LINKED" = "$(realpath -m "$WRAPPER_SRC")" ] || [ "$LINKED" = "$HOME/Projects/vault-gate/bw-wrapper.sh" ]; }; then
     rm -f "$WRAPPER_TARGET"
     echo "  rm $WRAPPER_TARGET"
 elif [ -e "$WRAPPER_TARGET" ] || [ -L "$WRAPPER_TARGET" ]; then
     echo "  skipped $WRAPPER_TARGET (not our symlink)"
 fi
+# the other names install.sh moves to the copy: removed only while they point at it
+for l in "$HOME/.local/share/vault-gate/bin/bw" "$CLAUDE_SCRIPTS/bw"; do
+    if [ -L "$l" ] && [ "$(readlink "$l")" = "$INSTALL_DIR/bw" ]; then
+        rm -f "$l"
+        echo "  rm $l"
+    fi
+done
 # each copy goes only while it is what the record says was installed; the record goes when none is left
 RECORD="$INSTALL_DIR/bw.sha256"; kept=0
 if [ -f "$RECORD" ] && [ ! -L "$RECORD" ]; then

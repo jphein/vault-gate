@@ -2,7 +2,15 @@
 # Install vault-gate: symlink scripts into ~/.claude/scripts/ and register
 # the PreToolUse-Bash hook in ~/.claude/settings.local.json.
 # Idempotent — safe to re-run.
+#   install.sh          install or update (VAULT_GATE_REPOINT_SHARED=1: also move a synced ~/.claude's links)
+#   install.sh --check  read only: do the installed copies, links and hook match this checkout's HEAD?
+#                       exit 0 yes | 1 drift | 3 no drift, but the shared links still wait for the repoint
 set -euo pipefail
+case "${1:-}" in
+    "") MODE=install ;;
+    --check) MODE=check ;;
+    *) echo "usage: install.sh [--check]" >&2; exit 2 ;;
+esac
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 CLAUDE_SCRIPTS="$HOME/.claude/scripts"
@@ -14,7 +22,7 @@ CONFIG_FILE="$CONFIG_DIR/config"
 # ~/.claude/settings.local.json mid-session can detach the in-memory hook
 # chain (Claude Code loads hooks at startup, not on file change) — so the
 # very hook you just installed silently won't fire until you restart.
-if [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ] && [ -z "${VAULT_GATE_FROM_CLAUDE:-}" ]; then
+if [ "$MODE" = install ] && [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ] && [ -z "${VAULT_GATE_FROM_CLAUDE:-}" ]; then
     RED='\033[1;31m'; YELLOW='\033[1;33m'; RESET='\033[0m'
     {
         echo ""
@@ -43,7 +51,7 @@ if [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ] && [ -z "${VAULT_GATE_FROM_CLAUDE:-}" ];
     fi
 fi
 
-echo ">>> Installing vault-gate from ${REPO_ROOT}..."
+[ "$MODE" = check ] || echo ">>> Installing vault-gate from ${REPO_ROOT}..."
 
 # 0. The wrapper is what every vault call on this host runs, so it is installed as a copy of the COMMITTED file,
 # outside every synced tree (a link into a synced checkout lets any synced host change it). Checked before anything
@@ -82,55 +90,12 @@ chain_safe() {
 }
 # <<< chain_safe
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD)" \
-    || { echo "  ERROR: $REPO_ROOT is not a git checkout, so the wrapper cannot be verified: nothing installed" >&2; exit 1; }
+    || { echo "  ERROR: $REPO_ROOT is not a git checkout, so nothing can be verified" >&2; exit 1; }
 # the hook's scripts and everything they run are installed the same way, under their own names
 HELPERS=(vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh)
-declare -A WANT
-for f in bw-wrapper.sh "${HELPERS[@]}"; do
-    WANT[$f]="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:$f" | sha256sum | cut -d' ' -f1)"
-    [ "$(sha "$REPO_ROOT/$f")" = "${WANT[$f]}" ] \
-        || { echo "  ERROR: $f differs from commit $COMMIT: nothing installed" >&2; exit 1; }
-done
-PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
-PATH_MARKER_END="# <<< vault-gate PATH <<<"
-RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
-# every directory something is written in or removed from, then every file that is rewritten: a link there is refused,
-# never followed. All of it before the first change.
-for dir in "$HOME" "$CONFIG_DIR" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN"; do
-    chain_safe "$dir" || { echo "  nothing installed" >&2; exit 1; }
-done
-no_link() { [ ! -L "$1" ] || { echo "  ERROR: $1 is a symlink, and install would write it: nothing installed" >&2; exit 1; }; }
-PATH_SNIPPET="$PATH_MARKER_BEGIN
-case \"\$PATH\" in
-    \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;
-    *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;;
-esac
-$PATH_MARKER_END"
-# rc_wanted FILE: its content with the one current block at the end (an older block, or one that a later line could
-# overtake, is taken out first)
-rc_wanted() {
-    local body
-    body="$(awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1")"
-    printf '%s\n\n%s\n' "$body" "$PATH_SNIPPET"
-}
-# a wrapper name that is not ours would be what runs: refused, rather than installing beside it and reporting success
-if [ -e "$LOCAL_BIN/bw" ] || [ -L "$LOCAL_BIN/bw" ]; then
-    LINKED=""
-    [ ! -L "$LOCAL_BIN/bw" ] || LINKED="$(readlink "$LOCAL_BIN/bw")"
-    [ "$LINKED" = "$INSTALLED" ] || [ "$LINKED" = "$WRAPPER_SRC" ] || [ "$LINKED" = "$(realpath -m "$WRAPPER_SRC")" ] \
-        || { echo "  ERROR: $LOCAL_BIN/bw is not vault-gate's (${LINKED:-a file}): move it away, then run again. nothing installed" >&2; exit 1; }
-fi
-no_link "$CONFIG_FILE"
-[ -n "${VAULT_GATE_NO_HOOK:-}" ] || no_link "$SETTINGS"
-for rcfile in "${RC_FILES[@]}"; do
-    [ -f "$rcfile" ] || continue
-    ! grep -qxF "$PATH_MARKER_BEGIN" "$rcfile" || grep -qxF "$PATH_MARKER_END" "$rcfile" \
-        || { echo "  ERROR: $rcfile has a vault-gate PATH block with no end line: fix it by hand. nothing installed" >&2; exit 1; }
-    cmp -s <(rc_wanted "$rcfile") "$rcfile" || no_link "$rcfile"   # one that needs no change is only read
-done
-# Neither the copy nor the link may sit in a folder Syncthing shares, as this host's own config lists them. No config
-# means the folders are unknown: refused, unless VAULT_GATE_SYNC_ROOTS_OK=<reason> says why that is right here.
-SHARED="$(python3 -I - "$HOME" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" <<'PYEOF'
+# sync_scan SCRIPTS DIR...: refuses when a DIR is in a folder Syncthing shares, and prints "shared" when SCRIPTS is
+sync_scan() {
+python3 -I - "$HOME" "$@" <<'PYEOF'
 import os, sys, xml.etree.ElementTree as E
 
 home, scripts, dirs = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -160,7 +125,179 @@ for config in configs:
         if os.path.commonpath([root, os.path.realpath(scripts)]) == root:
             print("shared")
 PYEOF
-)"
+}
+# the other name login shells try first (claude-config's install-bw-path.sh): per host, repointed when it exists
+ALT_DIR="$HOME/.local/share/vault-gate/bin"
+# older installs and claude-config link into this place, wherever this run's checkout is
+LEGACY_ROOT="$HOME/Projects/vault-gate"
+# from_checkout LINK_TARGET SOURCE: it is this checkout's SOURCE, or the usual one's
+from_checkout() { [ "$1" = "$REPO_ROOT/$2" ] || [ "$1" = "$(realpath -m "$REPO_ROOT/$2")" ] || [ "$1" = "$LEGACY_ROOT/$2" ]; }
+# every host that shares ~/.claude and uses the vault; the shared links move only when each has the copies
+VAULT_HOSTS=(familiar katana serialhub)
+NAMES=(bw "${HELPERS[@]}")
+source_of() { if [ "$1" = bw ]; then echo bw-wrapper.sh; else echo "$1"; fi; }
+head_sha() { git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:$(source_of "$1")" | sha256sum | cut -d' ' -f1; }
+# "<sha|missing> <name>" per installed copy of the host it runs on: reads and hashes, runs none of them
+HOST_REPORT='d="$HOME/.local/lib/vault-gate"
+for n in bw vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh; do
+    if [ -f "$d/$n" ] && [ ! -L "$d/$n" ] && [ ! -L "$d" ]; then s=$(sha256sum < "$d/$n"); echo "${s%% *} $n"; else echo "missing $n"; fi
+done'
+# HOSTS_LOG gets one line per host and file; returns 1 unless every one is at HEAD
+HOSTS_LOG=""
+hosts_ready() {
+    local h n got want rc=0 report me
+    me="$(hostname -s)"
+    local hosts=("${VAULT_HOSTS[@]}")
+    [[ " ${hosts[*]} " == *" $me "* ]] || hosts+=("$me")
+    for h in "${hosts[@]}"; do
+        if [ "$h" = "$me" ]; then report="$(bash -c "$HOST_REPORT" 2>/dev/null)" || report=""
+        else report="$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" "$HOST_REPORT" 2>/dev/null)" || report=""; fi
+        if [ -z "$report" ]; then
+            echo "  ERROR: $h: could not be read (ssh)" >&2; rc=1; continue
+        fi
+        for n in "${NAMES[@]}"; do
+            got="$(awk -v n="$n" '$2 == n { print $1; exit }' <<<"$report")"
+            want="$(head_sha "$n")"
+            HOSTS_LOG+="$h $n ${got:-missing}"$'\n'
+            if [ "$got" != "$want" ]; then
+                if [ "${got:-missing}" = missing ]; then echo "  ERROR: $h: $n is missing" >&2
+                else echo "  ERROR: $h: $n is ${got:0:12}, HEAD has ${want:0:12} (mismatched)" >&2; fi
+                rc=1
+            fi
+        done
+    done
+    return $rc
+}
+
+# --- --check: one line per thing, nothing written, nothing that is hashed is run -------------------------------------
+if [ "$MODE" = check ]; then
+    drift=0; pending=()
+    good() { echo "ok    $1"; }
+    wrong() { echo "DRIFT $1"; drift=1; }
+    SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN")" || { wrong "synced folders: see the error above"; SHARED=""; }
+    if chain_safe "$INSTALL_DIR"; then good "$INSTALL_DIR: no link or foreign-writable directory on the way"
+    else wrong "$INSTALL_DIR: see the error above"; fi
+    for n in "${NAMES[@]}"; do
+        f="$INSTALL_DIR/$n"; want="$(head_sha "$n")"
+        if [ -L "$f" ]; then wrong "$f is a link"
+        elif [ ! -f "$f" ]; then wrong "$f is missing"
+        elif [ "$(sha "$f")" != "$want" ]; then wrong "$f differs from HEAD $(source_of "$n") ($(sha "$f"))"
+        else good "$f $want"; fi
+    done
+    # the wrapper's names on PATH
+    for l in "$LOCAL_BIN/bw" "$ALT_DIR/bw"; do
+        [ "$l" = "$LOCAL_BIN/bw" ] || [ -e "$l" ] || [ -L "$l" ] || continue
+        if [ "$(readlink "$l" 2>/dev/null || true)" = "$INSTALLED" ]; then good "$l -> the installed copy"
+        else wrong "$l does not link to the installed copy ($(readlink "$l" 2>/dev/null || echo 'not a link'))"; fi
+    done
+    # ~/.claude/scripts: the names a shared settings.json uses
+    for n in "${NAMES[@]}"; do
+        l="$CLAUDE_SCRIPTS/$n"
+        [ -e "$l" ] || [ -L "$l" ] || continue
+        to="$(readlink "$l" 2>/dev/null || true)"
+        if [ "$to" = "$INSTALL_DIR/$n" ]; then good "$l -> the installed copy"
+        elif [ "$SHARED" = shared ] && from_checkout "$to" "$(source_of "$n")"; then pending+=("$n")
+        else wrong "$l does not link to the installed copy (${to:-not a link})"; fi
+    done
+    # every script a vault-gate hook names, in either settings file
+    named="$(python3 -I - "$HOME" "$HOME/.claude/settings.json" "$SETTINGS" <<'PYEOF'
+import json, os, re, sys
+
+home = sys.argv[1]
+for path in sys.argv[2:]:
+    if not os.path.exists(path):
+        continue
+    try:
+        with open(path) as f:
+            entries = json.load(f).get("hooks", {}).get("PreToolUse", [])
+        commands = [h.get("command", "") for e in entries for h in e.get("hooks", [])]
+    except (OSError, ValueError, AttributeError):
+        print(f"unreadable\t{path}")
+        continue
+    for command in commands:
+        if "vault-gate" not in command:
+            continue
+        found = [t for t in re.findall(r"""[^\s"'=;|&()<>]+""", command)
+                 if "/" in t and ("/vault-gate/" in t or re.fullmatch(r"vault-[a-z-]+\.(sh|py)", t.rsplit("/", 1)[1]))]
+        for t in found or ["(no path)"]:
+            t = re.sub(r"^(\$\{HOME\}|\$HOME|~)(?=/)", lambda m: home, t)
+            print(f"{path}\t{t}")
+PYEOF
+)" || named=""
+    [ -n "$named" ] || wrong "no vault-gate PreToolUse hook in $HOME/.claude/settings.json or $SETTINGS"
+    while IFS=$'\t' read -r from t; do
+        [ -n "$from" ] || continue
+        n="${t##*/}"
+        if [ "$from" = unreadable ]; then wrong "hook: $t cannot be read"
+        elif [ "$t" = "$INSTALL_DIR/$n" ] && [ -f "$t" ] && [ ! -L "$t" ]; then good "hook in $from names $t"
+        elif [ "$t" = "$CLAUDE_SCRIPTS/$n" ] && [ -L "$t" ] && [[ " ${HELPERS[*]} " == *" $n "* ]]; then good "hook in $from names the link $t (judged above)"
+        else wrong "hook in $from names $t, which is not an installed path"; fi
+    done <<<"$(sort -u <<<"$named")"
+    if [ "${#pending[@]}" -gt 0 ]; then
+        echo "PENDING shared links still point into the checkout: rollout pending (${pending[*]})"
+    fi
+    [ "$drift" = 0 ] || exit 1
+    [ "${#pending[@]}" = 0 ] || exit 3
+    exit 0
+fi
+
+declare -A WANT
+for f in bw-wrapper.sh "${HELPERS[@]}"; do
+    WANT[$f]="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:$f" | sha256sum | cut -d' ' -f1)"
+    [ "$(sha "$REPO_ROOT/$f")" = "${WANT[$f]}" ] \
+        || { echo "  ERROR: $f differs from commit $COMMIT: nothing installed" >&2; exit 1; }
+done
+PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
+PATH_MARKER_END="# <<< vault-gate PATH <<<"
+RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
+# every directory something is written in or removed from, then every file that is rewritten: a link there is refused,
+# never followed. All of it before the first change.
+for dir in "$HOME" "$CONFIG_DIR" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN"; do
+    chain_safe "$dir" || { echo "  nothing installed" >&2; exit 1; }
+done
+no_link() { [ ! -L "$1" ] || { echo "  ERROR: $1 is a symlink, and install would write it: nothing installed" >&2; exit 1; }; }
+PATH_SNIPPET="$PATH_MARKER_BEGIN
+case \"\$PATH\" in
+    \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*|\"\$HOME/.local/share/vault-gate/bin:\"*) ;;
+    *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;;
+esac
+$PATH_MARKER_END"
+# rc_wanted FILE: its content with the one current block at the end (an older block, or one that a later line could
+# overtake, is taken out first)
+rc_wanted() {
+    local body
+    body="$(awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1")"
+    printf '%s\n\n%s\n' "$body" "$PATH_SNIPPET"
+}
+# a wrapper name that is not ours would be what runs: refused, rather than installing beside it and reporting success
+if [ -e "$LOCAL_BIN/bw" ] || [ -L "$LOCAL_BIN/bw" ]; then
+    LINKED=""
+    [ ! -L "$LOCAL_BIN/bw" ] || LINKED="$(readlink "$LOCAL_BIN/bw")"
+    [ "$LINKED" = "$INSTALLED" ] || from_checkout "$LINKED" bw-wrapper.sh \
+        || { echo "  ERROR: $LOCAL_BIN/bw is not vault-gate's (${LINKED:-a file}): move it away, then run again. nothing installed" >&2; exit 1; }
+fi
+no_link "$CONFIG_FILE"
+[ -n "${VAULT_GATE_NO_HOOK:-}" ] || no_link "$SETTINGS"
+for rcfile in "${RC_FILES[@]}"; do
+    [ -f "$rcfile" ] || continue
+    ! grep -qxF "$PATH_MARKER_BEGIN" "$rcfile" || grep -qxF "$PATH_MARKER_END" "$rcfile" \
+        || { echo "  ERROR: $rcfile has a vault-gate PATH block with no end line: fix it by hand. nothing installed" >&2; exit 1; }
+    cmp -s <(rc_wanted "$rcfile") "$rcfile" || no_link "$rcfile"   # one that needs no change is only read
+done
+ALT=""
+if [ -e "$ALT_DIR/bw" ] || [ -L "$ALT_DIR/bw" ]; then
+    ALT="$ALT_DIR"
+    chain_safe "$ALT_DIR" || { echo "  nothing installed" >&2; exit 1; }
+    to="$(readlink "$ALT_DIR/bw" 2>/dev/null || true)"
+    [ "$to" = "$INSTALLED" ] || from_checkout "$to" bw-wrapper.sh \
+        || { echo "  ERROR: $ALT_DIR/bw is not vault-gate's (${to:-a file}), and login shells run it first: nothing installed" >&2; exit 1; }
+fi
+# Neither the copy nor the link may sit in a folder Syncthing shares, as this host's own config lists them. No config
+# means the folders are unknown: refused, unless VAULT_GATE_SYNC_ROOTS_OK=<reason> says why that is right here.
+SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" ${ALT:+"$ALT"})"
+if [ "$SHARED" = shared ] && [ -n "${VAULT_GATE_REPOINT_SHARED:-}" ]; then
+    hosts_ready || { echo "  REPOINT refused: run install.sh on the hosts above first. nothing installed" >&2; exit 1; }
+fi
 
 # 1. Create default config if not present
 chain_safe "$CONFIG_DIR" create
@@ -208,12 +345,31 @@ if [ "$SHARED" = shared ] && [ -z "${VAULT_GATE_REPOINT_SHARED:-}" ]; then
     echo "           VAULT_GATE_REPOINT_SHARED=1 ./install.sh"
 else
     chain_safe "$CLAUDE_SCRIPTS" create
-    for script in "${HELPERS[@]}"; do
+    changes=""
+    for script in "${NAMES[@]}"; do
         target="$CLAUDE_SCRIPTS/$script"
+        was="$(readlink "$target" 2>/dev/null || true)"
+        # bw there is not this installer's: it is moved to the copy only if it runs this checkout's wrapper
+        [ "$script" != bw ] || from_checkout "$was" bw-wrapper.sh || continue
+        [ "$was" != "$INSTALL_DIR/$script" ] || continue
         rm -f "$target"
         ln -s "$INSTALL_DIR/$script" "$target"
         echo "  ln -s $INSTALL_DIR/$script $target"
+        changes+="$target ${was:-(none)} -> $INSTALL_DIR/$script"$'\n'
     done
+    if [ "$SHARED" = shared ] && [ -n "$changes" ]; then
+        # nothing here commits: ~/.claude is a synced git tree, whose changes go through claude-config's own path
+        STATE="$HOME/.local/state/vault-gate"; mkdir -p "$STATE"
+        log="$(mktemp "$STATE/repoint-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
+        printf 'vault-gate shared-link repoint at %s\nhashes read per host:\n%slink changes:\n%s' "$COMMIT" "$HOSTS_LOG" "$changes" | tee "$log"
+        echo "  log: $log"
+        echo "  now: one claude-config commit with these links AND scripts/checks/vault-links.sh's expected targets"
+    fi
+fi
+if [ -n "$ALT" ] && [ "$(readlink "$ALT/bw")" != "$INSTALLED" ]; then
+    # per host, not synced: login shells try this name before ~/.local/bin
+    ln -sfn "$INSTALLED" "$ALT/bw"
+    echo "  ln -s $INSTALLED $ALT/bw"
 fi
 
 # the wrapper name points at its copy (anything else there was refused above)

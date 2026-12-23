@@ -14,6 +14,15 @@ trap 'rm -rf "${T:?}" "${STICKY:?}"' EXIT
 mkdir -p "$T/bin" "$T/run" "$T/repo"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/secret-tool"; chmod +x "$T/bin/secret-tool"   # uninstall never reaches the keyring
 
+printf '#!/bin/sh\necho familiar\n' > "$T/bin/hostname"
+cat > "$T/bin/ssh" <<EOF
+#!/usr/bin/env bash
+while [ "\$1" = -o ]; do shift 2; done
+echo "\$1" >> "$T/ssh.calls"
+[ -d "$T/hosts/\$1" ] || exit 255
+HOME="$T/hosts/\$1" bash -c "\$2"
+EOF
+chmod +x "$T/bin/hostname" "$T/bin/ssh"
 cp "$R/install.sh" "$R/uninstall.sh" "$R/bw-wrapper.sh" "$R"/vault-gate.sh "$R"/vault-gate-match.py "$R"/vault-unlock.sh \
   "$R"/vault-unlock-inline.sh "$R"/vault-login.sh "$T/repo/"
 [ ! -f "$R/install-paths.sh" ] || cp "$R/install-paths.sh" "$T/repo/"   # only an older installer has one
@@ -21,14 +30,27 @@ g() { git -C "$T/repo" -c user.email=t@t -c user.name=t -c core.hooksPath=/dev/n
 g init -q && g add -A && g commit -qm seed
 WANT="$(g cat-file blob HEAD:bw-wrapper.sh | sha256sum)"
 
+# hosts: katana and serialhub with the committed files; this host's own copies come from a plain install
+fleet() {
+  rm -rf "${T:?}/hosts" "${T:?}/ssh.calls"
+  local h f
+  for h in katana serialhub; do
+    mkdir -p "$T/hosts/$h/.local/lib/vault-gate"
+    for f in vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh; do
+      g cat-file blob "HEAD:$f" > "$T/hosts/$h/.local/lib/vault-gate/$f"
+    done
+    g cat-file blob HEAD:bw-wrapper.sh > "$T/hosts/$h/.local/lib/vault-gate/bw"
+  done
+}
 # inenv SCRIPT [VAR=value ...]
 inenv() { local s="$1"; shift; env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" \
-  VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 VAULT_GATE_REPOINT_SHARED=1 "$@" bash "$T/repo/$s" > "$T/out" 2>&1; RC=$?; }
+  VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 "$@" bash "$T/repo/$s" > "$T/out" 2>&1; RC=$?; }
 # roots FOLDER...: the fake host's Syncthing config (its <defaults> folder is "~", which shares nothing)
 roots() { mkdir -p "$H/.local/state/syncthing"
   { echo '<configuration><defaults><folder path="~"/></defaults>'; local r; for r in "$@"; do echo "<folder path=\"$r\"/>"; done; echo '</configuration>'; } \
     > "$H/.local/state/syncthing/config.xml"; }
-newhome() { H="$T/home.$1"; mkdir -p "$H/.local/bin"; COPY="$H/.local/lib/vault-gate/bw"; LINK="$H/.local/bin/bw"; roots '~/Projects' '~/.claude'; }
+newhome() { H="$T/home.$1"; mkdir -p "$H/.local/bin"; COPY="$H/.local/lib/vault-gate/bw"; LINK="$H/.local/bin/bw"; roots '~/Projects'; }
+synced() { roots '~/Projects' '~/.claude'; }
 # nothing of the install exists under $H
 untouched() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config" ] && [ ! -e "$H/.claude" ]; }
 digest() { sha256sum < "$1"; }
@@ -193,6 +215,8 @@ check "the hook leaves a plain settings.local.json" '! grep -q vault-gate "$H/.c
 newhome settingslink; mkdir -p "$H/.claude"; printf '%s' "$HOOKS" > "$T/victim.json"; ln -s "$T/victim.json" "$H/.claude/settings.local.json"; inenv uninstall.sh
 check "a linked settings.local.json is not written through" '[ $RC -eq 0 ] && [ "$(cat "$T/victim.json")" = "$HOOKS" ] && [ -L "$H/.claude/settings.local.json" ]'
 
+HELPERS="vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh"
+for_all_links() { local f; for f in $HELPERS bw; do [ "$(readlink "$H/.claude/scripts/$f")" = "$H/.local/lib/vault-gate/$f" ] || return 1; done; }
 # install's own writes: no linked directory or file is written through, and no planted module runs
 hooked() { inenv install.sh VAULT_GATE_NO_HOOK=; }
 SET='{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"keep-me"}]}]}}'
@@ -252,7 +276,7 @@ newhome oldlinks; mkdir -p "$H/.claude/scripts"; for f in $HELPERS; do ln -s "$T
 check "uninstall knows the older checkout links as ours" '[ $RC -eq 0 ] && [ -z "$(ls -A "$H/.claude/scripts")" ]'
 
 # a synced ~/.claude: its links reach other hosts, so they change only on request
-newhome shared; mkdir -p "$H/.claude/scripts"; ln -s "$T/repo/vault-gate.sh" "$H/.claude/scripts/vault-gate.sh"
+newhome shared; synced; mkdir -p "$H/.claude/scripts"; ln -s "$T/repo/vault-gate.sh" "$H/.claude/scripts/vault-gate.sh"
 inenv install.sh VAULT_GATE_REPOINT_SHARED=
 check "synced ~/.claude: copies installed, links untouched, and it says so" '[ $RC -eq 0 ] && [ -f "$(L)/vault-gate.sh" ] && [ "$(readlink "$H/.claude/scripts/vault-gate.sh")" = "$T/repo/vault-gate.sh" ] && [ "$(ls -A "$H/.claude/scripts")" = vault-gate.sh ] && grep -q "links were NOT changed" "$T/out"'
 newhome unshared; roots '~/Projects'; inenv install.sh VAULT_GATE_REPOINT_SHARED=
@@ -270,5 +294,85 @@ sum="$(digest "$H/.bashrc")"; inenv install.sh
 check "and a further run leaves the rc file as it is" '[ "$(digest "$H/.bashrc")" = "$sum" ]'
 printf '%s\nexport KEEP=1\n' "$BEGIN" > "$H/.bashrc"; inenv install.sh
 check "a block with no end line: refused, the file untouched" '[ $RC -ne 0 ] && grep -q KEEP "$H/.bashrc"'
+
+# --- the shared repoint: only when every vault host has the copies ----------------------------------------------
+old_links() { mkdir -p "$H/.claude/scripts"; local f; for f in $HELPERS; do ln -sfn "$T/repo/$f" "$H/.claude/scripts/$f"; done; ln -sfn "$T/repo/bw-wrapper.sh" "$H/.claude/scripts/bw"; }
+pointing_old() { local f; for f in $HELPERS; do [ "$(readlink "$H/.claude/scripts/$f")" = "$T/repo/$f" ] || return 1; done; [ "$(readlink "$H/.claude/scripts/bw")" = "$T/repo/bw-wrapper.sh" ]; }
+flip() { inenv install.sh VAULT_GATE_REPOINT_SHARED=1; }
+ready() { newhome "$1"; synced; old_links; fleet; inenv install.sh; rm -f "$T/ssh.calls"; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; }
+
+newhome flipfirst; synced; old_links; fleet; flip
+check "repoint before this host has the copies: refused, naming it, nothing written" '[ $RC -ne 0 ] && grep -q "familiar: bw is missing" "$T/out" && pointing_old && [ ! -e "$COPY" ]'
+ready flipmissing; rm -rf "$T/hosts/katana/.local"; flip
+check "repoint with a host missing the copies: refused and named" '[ $RC -ne 0 ] && grep -q "katana: vault-gate.sh is missing" "$T/out" && pointing_old'
+ready flipgone; rm -rf "$T/hosts/serialhub"; flip
+check "repoint with a host that cannot be read: refused and named" '[ $RC -ne 0 ] && grep -q "serialhub: could not be read" "$T/out" && pointing_old'
+ready flipbad; echo x >> "$T/hosts/serialhub/.local/lib/vault-gate/vault-login.sh"; flip
+check "repoint with a mismatched copy: refused and named" '[ $RC -ne 0 ] && grep -q "serialhub: vault-login.sh is .*mismatched" "$T/out" && pointing_old'
+ready fliplink; ln -sfn "$T/repo/bw-wrapper.sh" "$T/hosts/katana/.local/lib/vault-gate/bw"; flip
+check "repoint where a host's copy is a link to equal bytes: refused" '[ $RC -ne 0 ] && grep -q "katana: bw is missing" "$T/out" && pointing_old'
+ready flipgood; flip
+check "repoint with all three good: the six links move" '[ $RC -eq 0 ] && for_all_links'
+check "it asked the two other hosts over ssh" '[ "$(sort -u "$T/ssh.calls" | tr "\n" " ")" = "katana serialhub " ]'
+check "it logs each host and file hash and each link change, and commits nothing" 'log="$(ls "$H"/.local/state/vault-gate/repoint-*)" && [ "$(grep -cE "^(familiar|katana|serialhub) [^ ]+ [0-9a-f]{64}\$" "$log")" = 18 ] && [ "$(grep -c " -> " "$log")" = 6 ] && grep -q "vault-links.sh" "$T/out"'
+
+# --- the other name login shells try first ----------------------------------------------------------------------
+newhome altname; mkdir -p "$H/.local/share/vault-gate/bin"; ln -s "$T/repo/bw-wrapper.sh" "$H/.local/share/vault-gate/bin/bw"; : > "$H/.profile"; inenv install.sh
+check "claude-config's first-on-PATH link moves to the copy" '[ $RC -eq 0 ] && [ "$(readlink "$H/.local/share/vault-gate/bin/bw")" = "$COPY" ]'
+check "the block leaves that directory first" '[ "$(env -i HOME="$H" PATH="$H/.local/share/vault-gate/bin:/usr/bin:/bin" bash --norc --noprofile -c ". \"\$HOME/.profile\"; echo \${PATH%%:*}")" = "$H/.local/share/vault-gate/bin" ]'
+inenv uninstall.sh
+check "uninstall removes it too" '[ ! -L "$H/.local/share/vault-gate/bin/bw" ]'
+newhome altforeign; mkdir -p "$H/.local/share/vault-gate/bin"; ln -s /usr/bin/true "$H/.local/share/vault-gate/bin/bw"; inenv install.sh
+check "a foreign link there: install fails, writes nothing" '[ $RC -ne 0 ] && [ ! -e "$COPY" ]'
+
+# --- --check ------------------------------------------------------------------------------------------------------
+checkrun() { inenv_check "$@"; }
+inenv_check() { env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" bash "$T/repo/install.sh" --check > "$T/out" 2>&1; RC=$?; }
+clean() { newhome "$1"; hooked; }
+snap() { find "$H" -printf '%P %y %s %T@ %l\n' | LC_ALL=C sort; }
+clean chk; before="$(snap)"; inenv_check
+check "--check after a clean install: exit 0, one line per copy, writes nothing" '[ $RC -eq 0 ] && [ "$(grep -cE "^ok    $H/.local/lib/vault-gate/[^ :]+ [0-9a-f]{64}\$" "$T/out")" = 6 ] && ! grep -qE "^(DRIFT|PENDING)" "$T/out" && [ "$(snap)" = "$before" ]'
+echo x >> "$H/.local/lib/vault-gate/vault-unlock.sh"; inenv_check
+check "--check: a modified copy is drift, named" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-unlock.sh differs from HEAD" "$T/out"'
+clean chkmiss; rm "$COPY"; inenv_check
+check "--check: a missing copy is drift, named" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-gate/bw is missing" "$T/out"'
+clean chkhook; sed -i "s|\$HOME/.local/lib/vault-gate/vault-gate.sh|$T/repo/vault-gate.sh|" "$H/.claude/settings.local.json"; inenv_check
+check "--check: a hook that points back into the checkout is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*$T/repo/vault-gate.sh" "$T/out"'
+clean chklink; ln -sfn "$T/repo/vault-gate.sh" "$H/.claude/scripts/vault-gate.sh"; inenv_check
+check "--check: an unsynced link back into the checkout is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/scripts/vault-gate.sh" "$T/out"'
+clean chknohook; rm "$H/.claude/settings.local.json"; inenv_check
+check "--check: no hook at all is drift" '[ $RC -eq 1 ] && grep -q "no vault-gate PreToolUse hook" "$T/out"'
+newhome chkshared; synced; old_links; inenv install.sh
+printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"G=\\"$HOME/.claude/scripts/vault-gate.sh\\"; python3 -I \\"$HOME/.claude/scripts/vault-gate-match.py\\"; bash \\"$G\\""}]}]}}' > "$H/.claude/settings.json"
+inenv_check
+check "--check: shared links awaiting the repoint are PENDING, not drift and not green" '[ $RC -eq 3 ] && grep -q "^PENDING shared links still point into the checkout: rollout pending" "$T/out" && ! grep -q "^DRIFT" "$T/out"'
+fleet; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; flip; inenv_check
+check "--check after the repoint: exit 0" '[ $RC -eq 0 ] && ! grep -qE "^(DRIFT|PENDING)" "$T/out"'
+
+# --- installing from another clone than the one today's links point into --------------------------------------
+legacy() { newhome "$1"; synced; local U="$H/Projects/vault-gate" f; mkdir -p "$H/.claude/scripts" "$H/.local/share/vault-gate/bin"
+  for f in $HELPERS; do ln -s "$U/$f" "$H/.claude/scripts/$f"; done
+  ln -s "$U/bw-wrapper.sh" "$H/.claude/scripts/bw"; ln -s "$U/bw-wrapper.sh" "$LINK"; ln -s "$U/bw-wrapper.sh" "$H/.local/share/vault-gate/bin/bw"; }
+legacy elsewhere; hooked
+check "links into ~/Projects/vault-gate are ours from any clone" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$COPY" ] && [ "$(readlink "$H/.local/share/vault-gate/bin/bw")" = "$COPY" ]'
+inenv_check
+check "--check there: the six shared links are pending" '[ $RC -eq 3 ] && grep -q "^PENDING .*(bw vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh)" "$T/out"'
+fleet; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; flip
+check "the repoint from another clone moves all six" '[ $RC -eq 0 ] && for_all_links'
+legacy elseun; inenv uninstall.sh
+check "uninstall knows them too" '[ $RC -eq 0 ] && [ -z "$(ls -A "$H/.claude/scripts" | grep -vx bw)" ] && [ ! -L "$LINK" ]'
+
+# a host that is not in the list is still checked before it moves the links
+ready otherhost; printf '#!/bin/sh\necho gpu9\n' > "$T/bin/hostname"; rm -rf "$T/hosts/familiar"; mv "$H/.local/lib/vault-gate" "$T/lib.off"
+mkdir -p "$T/hosts/familiar/.local/lib"; cp -r "$T/lib.off" "$T/hosts/familiar/.local/lib/vault-gate"; flip
+check "an unlisted host without its own copies: refused, naming it" '[ $RC -ne 0 ] && grep -q "gpu9: bw is missing" "$T/out" && pointing_old'
+printf '#!/bin/sh\necho familiar\n' > "$T/bin/hostname"
+
+# hooks that name something else beside the right paths
+addhook() { python3 -I -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["hooks"]["PreToolUse"][0]["hooks"].append({"type":"command","command":sys.argv[2]}); json.dump(s,open(p,"w"))' "$H/.claude/settings.local.json" "$1"; }
+clean chkextra; addhook "bash $T/repo/bw-wrapper.sh # /vault-gate/"; sed -i "s|$T/repo/bw-wrapper.sh|$T/vault-gate/bw-wrapper.sh|" "$H/.claude/settings.local.json"; inenv_check
+check "--check: a second hook running a checkout file is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*$T/vault-gate/bw-wrapper.sh" "$T/out"'
+clean chkother; ln -s "$T/repo/vault-gate.sh" "$H/.claude/scripts/vault-other.sh"; addhook "bash \$HOME/.claude/scripts/vault-other.sh # vault-gate"; inenv_check
+check "--check: a hook naming a link that is not one of ours is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*vault-other.sh" "$T/out"'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
