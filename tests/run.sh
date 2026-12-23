@@ -213,7 +213,7 @@ out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_
 [ $rc -eq 2 ] && [ ! -f "$T/run/bw-session-token" ] && grep -q "Cached token is locked" <<<"$out" && grep -q "VAULT: Unlock window opened on" <<<"$out" && ! grep -q "DRY-RUN" <<<"$out" \
   && ok "VAULT_GATE_DRY_RUN in a hook-shaped call changes nothing: token cleared, window opened, blocked" || bad "env dry run honoured: rc=$rc token=$([ -f "$T/run/bw-session-token" ] && echo kept || echo cleared) out=$(tr '\n' ' ' <<<"$out" | cut -c1-300)"
 rm -rf "$T/run/vault-gate.remote-open"
-# Nor can the config file: it is sourced after the flag is set, and the flag is readonly.
+# Nor can the config file: it is read as data, only for its known keys, and the flag is readonly.
 mkdir -p "$T/.config/vault-gate"; printf 'VG_DRY_RUN=1\nDRY_RUN=1\n' > "$T/.config/vault-gate/config"
 printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"
 out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_MAX_WAIT=1); rc=$?

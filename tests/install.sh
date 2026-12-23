@@ -319,7 +319,11 @@ check "it logs each host and file hash and each link change, and commits nothing
 # --- the other name login shells try first ----------------------------------------------------------------------
 newhome altname; mkdir -p "$H/.local/share/vault-gate/bin"; ln -s "$T/repo/bw-wrapper.sh" "$H/.local/share/vault-gate/bin/bw"; : > "$H/.profile"; inenv install.sh
 check "claude-config's first-on-PATH link moves to the copy" '[ $RC -eq 0 ] && [ "$(readlink "$H/.local/share/vault-gate/bin/bw")" = "$COPY" ]'
-check "the block leaves that directory first" '[ "$(env -i HOME="$H" PATH="$H/.local/share/vault-gate/bin:/usr/bin:/bin" bash --norc --noprofile -c ". \"\$HOME/.profile\"; echo \${PATH%%:*}")" = "$H/.local/share/vault-gate/bin" ]'
+lead() { env -i HOME="$H" PATH="$H/.local/share/vault-gate/bin:$T/realcli:$H/.local/bin:/usr/bin:/bin" bash --norc --noprofile -c '. "$HOME/.profile"; command -v bw'; }
+check "local bin goes first even with that directory already leading" '[ "$(lead)" = "$H/.local/share/vault-gate/bin/bw" ] || [ "$(lead)" = "$LINK" ]'
+rm "$H/.local/share/vault-gate/bin/bw"
+check "a leading alternate directory with no wrapper does not let a real CLI win" '[ "$(lead)" = "$LINK" ]'
+ln -s "$COPY" "$H/.local/share/vault-gate/bin/bw"
 inenv uninstall.sh
 check "uninstall removes it too" '[ ! -L "$H/.local/share/vault-gate/bin/bw" ]'
 newhome altforeign; mkdir -p "$H/.local/share/vault-gate/bin"; ln -s /usr/bin/true "$H/.local/share/vault-gate/bin/bw"; inenv install.sh
@@ -374,5 +378,70 @@ clean chkextra; addhook "bash $T/repo/bw-wrapper.sh # /vault-gate/"; sed -i "s|$
 check "--check: a second hook running a checkout file is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*$T/vault-gate/bw-wrapper.sh" "$T/out"'
 clean chkother; ln -s "$T/repo/vault-gate.sh" "$H/.claude/scripts/vault-other.sh"; addhook "bash \$HOME/.claude/scripts/vault-other.sh # vault-gate"; inenv_check
 check "--check: a hook naming a link that is not one of ours is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*vault-other.sh" "$T/out"'
+
+# --- round 5a: the config is data, never shell, and its directory is checked like the rest --------------------------
+READERS="vault-gate.sh bw-wrapper.sh vault-login.sh vault-unlock.sh check-cli-state.sh"
+block() { sed -n '/^# >>> vg_config/,/^# <<< vg_config/p' "$R/$1"; }
+check "the five readers of the config carry one and the same parser" '( one="$(block vault-gate.sh)"; [ -n "$one" ] || exit 1; for f in $READERS; do [ "$(block "$f")" = "$one" ] || exit 1; done )'
+check "no shipped script sources the config" '! grep -nE "(^|[;&|{(]|then|do)[[:space:]]*(source|\.)[[:space:]]+[^#]*(CONFIG_FILE|CFG\b|vault-gate/config)" "$R"/*.sh'
+cat > "$T/evil.conf" <<EOF
+touch "$T/conf-line"
+STORAGE=file
+VAULT_EMAIL=\$(touch "$T/conf-subst")
+VAULT_SERVER="https://vault.example.org"   # a comment
+LANE_HOST=1; touch "$T/conf-semi"
+  export LANE_HOST=1
+REMOTE_DESKTOPS="katana -oProxyCommand=$T/x bad;word a@[b] user@host.lan"  # order
+PATH=/nowhere
+BW=$T/bw-stub
+x[\$(touch "$T/conf-index")]=1
+EOF
+parsed() { env -i PATH=/usr/bin:/bin bash -c "$(block vault-gate.sh)"'
+  STORAGE=keyring; BW=keep; vg_config "$1"; printf "%s|" "$STORAGE" "${LANE_HOST:-}" "${VAULT_EMAIL:-}" "${VAULT_SERVER:-}" "${REMOTE_DESKTOPS:-}" "$BW" "$PATH"' _ "$1" 2>/dev/null; }
+check "the parser takes the six keys as text and nothing else" '[ "$(parsed "$T/evil.conf")" = "file|1|\$(touch \"$T/conf-subst\")|https://vault.example.org|katana user@host.lan|keep|/usr/bin:/bin|" ]'
+check "and evaluates nothing in it" '[ -z "$(ls "$T"/conf-* 2>/dev/null)" ]'
+printf 'STORAGE="keyring"\nLANE_HOST=0 # no\nVAULT_EMAIL=%s\nREMOTE_DESKTOP=%s' "'a@example.org'" katana > "$T/plain.conf"
+plain() { env -i PATH=/usr/bin:/bin bash -c "$(block vault-gate.sh)"'
+  vg_config "$1"; echo "$STORAGE $LANE_HOST $VAULT_EMAIL $REMOTE_DESKTOP"' _ "$1"; }
+check "quoted values, comments and a last line with no newline are read" '[ "$(plain "$T/plain.conf")" = "keyring 0 a@example.org katana" ]'
+# the hook itself, on a lane host of a fake HOME: it refuses before any CLI or window
+mkdir -p "$T/gatehome/.config/vault-gate" "$T/gaterun"; chmod 700 "$T/gaterun"
+printf 'touch "%s/gate-ran-config"\nLANE_HOST=1\n' "$T" > "$T/gatehome/.config/vault-gate/config"
+env -i HOME="$T/gatehome" XDG_RUNTIME_DIR="$T/gaterun" PATH=/usr/bin:/bin bash "$R/vault-gate.sh" </dev/null > "$T/out" 2>&1; RC=$?
+check "the gate run as a hook evaluates nothing in the config" '[ $RC -eq 2 ] && grep -q "LANE_HOST=1" "$T/out" && [ ! -e "$T/gate-ran-config" ]'
+
+for root in '~/.config' '~/.config/vault-gate'; do
+  newhome "cfgsync$((m=${m:-0}+1))"; roots '~/Projects' "$root"; inenv install.sh
+  check "a synced config folder $root: refused, nothing written" '[ $RC -ne 0 ] && grep -q "inside the synced folder" "$T/out" && untouched'
+done
+newhome cfggw; mkdir -p "$H/.config/vault-gate"; chmod g+w "$H/.config/vault-gate"; inenv install.sh
+check "a group-writable config directory: refused" '[ $RC -ne 0 ] && [ ! -e "$COPY" ]'
+newhome cfgumask; ( umask 000; inenv install.sh; exit $RC ); RC=$?
+check "under umask 000 the config it creates is not writable by others" '[ $RC -eq 0 ] && [ "$(stat -c %a "$H/.config/vault-gate/config")" = 644 ]'
+newhome cfgfile; mkdir -p "$H/.config/vault-gate"; echo STORAGE=file > "$H/.config/vault-gate/config"; chmod 660 "$H/.config/vault-gate/config"; inenv install.sh
+check "a group-writable config file: refused" '[ $RC -ne 0 ] && [ ! -e "$COPY" ] && grep -q "writable by others" "$T/out"'
+clean chkcfgsync; roots '~/Projects' '~/.config'; inenv_check
+check "--check: a config directory that became synced is drift" '[ $RC -eq 1 ] && grep -q "vault-gate is inside the synced folder" "$T/out"'
+
+# --- round 5c: --check reads modes and the saved PATH block ---------------------------------------------------------
+clean chkx; chmod 644 "$H/.local/lib/vault-gate/bw"; inenv_check
+check "--check: a copy without its exec bit is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-gate/bw has mode 644" "$T/out"'
+clean chkgw; chmod 775 "$H/.local/lib/vault-gate/vault-gate.sh"; inenv_check
+check "--check: a group-writable copy is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-gate.sh has mode 775" "$T/out"'
+clean chkrec; chmod 646 "$H/.local/lib/vault-gate/bw.sha256"; inenv_check
+check "--check: a world-writable record is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*bw.sha256 " "$T/out"'
+clean chkdir; chmod 775 "$H/.local/lib/vault-gate"; inenv_check
+check "--check: a group-writable install directory is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-gate" "$T/out"'
+clean chkcfgmode; chmod 666 "$H/.config/vault-gate/config"; inenv_check
+check "--check: a config others can write is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-gate/config" "$T/out"'
+rcclean() { newhome "$1"; : > "$H/.bashrc"; hooked; }
+rcclean chkrc; inenv_check
+check "--check: the current PATH block is ok" '[ $RC -eq 0 ] && grep -q "^ok    $H/.bashrc" "$T/out"'
+printf '%s\ncase ":$PATH:" in\n    *":$HOME/.local/bin:"*) ;;\n    *) export PATH="$HOME/.local/bin:$PATH" ;;\nesac\n# <<< vault-gate PATH <<<\n' "$BEGIN" > "$H/.bashrc"; inenv_check
+check "--check: the old anywhere-in-PATH block is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc" "$T/out"'
+rcclean chkrcgone; : > "$H/.bashrc"; inenv_check
+check "--check: a removed PATH block is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc" "$T/out"'
+rcclean chkrclate; printf 'export PATH="/opt/x:$PATH"\n' >> "$H/.bashrc"; inenv_check
+check "--check: a line after the block is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc" "$T/out"'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

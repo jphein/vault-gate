@@ -169,12 +169,31 @@ hosts_ready() {
     return $rc
 }
 
+PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
+PATH_MARKER_END="# <<< vault-gate PATH <<<"
+RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
+PATH_SNIPPET="$PATH_MARKER_BEGIN
+case \"\$PATH\" in
+    \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;
+    *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;;
+esac
+$PATH_MARKER_END"
+# rc_wanted FILE: its content with the one current block at the end (an older block, or one that a later line could
+# overtake, is taken out first)
+rc_wanted() {
+    local body
+    body="$(awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1")"
+    printf '%s\n\n%s\n' "$body" "$PATH_SNIPPET"
+}
 # --- --check: one line per thing, nothing written, nothing that is hashed is run -------------------------------------
 if [ "$MODE" = check ]; then
     drift=0; pending=()
     good() { echo "ok    $1"; }
     wrong() { echo "DRIFT $1"; drift=1; }
-    SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN")" || { wrong "synced folders: see the error above"; SHARED=""; }
+    SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$CONFIG_DIR")" || { wrong "synced folders: see the error above"; SHARED=""; }
+    # bits FILE|DIR NEEDED: the owner has the NEEDED bits and nobody else can write
+    bits() { local m; m="$(stat -c %a -- "$1")" && (( (8#$m & 8#022) == 0 && (8#$m & 8#$2) == 8#$2 )) \
+        || { wrong "$1 has mode ${m:-unknown} (needs $2 for its owner and no group or world write)"; return 1; }; }
     if chain_safe "$INSTALL_DIR"; then good "$INSTALL_DIR: no link or foreign-writable directory on the way"
     else wrong "$INSTALL_DIR: see the error above"; fi
     for n in "${NAMES[@]}"; do
@@ -182,7 +201,19 @@ if [ "$MODE" = check ]; then
         if [ -L "$f" ]; then wrong "$f is a link"
         elif [ ! -f "$f" ]; then wrong "$f is missing"
         elif [ "$(sha "$f")" != "$want" ]; then wrong "$f differs from HEAD $(source_of "$n") ($(sha "$f"))"
-        else good "$f $want"; fi
+        elif bits "$f" 500; then good "$f $want"; fi
+    done
+    [ ! -d "$INSTALL_DIR" ] || bits "$INSTALL_DIR" 500 || true
+    [ ! -e "$INSTALL_DIR/bw.sha256" ] || bits "$INSTALL_DIR/bw.sha256" 400 || true
+    if chain_safe "$CONFIG_DIR"; then
+        if [ -L "$CONFIG_FILE" ]; then wrong "$CONFIG_FILE is a link"
+        elif [ -e "$CONFIG_FILE" ]; then bits "$CONFIG_FILE" 400 || true; fi
+    else wrong "$CONFIG_DIR: see the error above"; fi
+    # the PATH block: what install would write, so an old, missing or overtaken one is drift
+    for rcfile in "${RC_FILES[@]}"; do
+        [ -f "$rcfile" ] || continue
+        if cmp -s <(rc_wanted "$rcfile") "$rcfile"; then good "$rcfile: the current PATH block, last"
+        else wrong "$rcfile: the vault-gate PATH block is missing, old or not last (run install.sh)"; fi
     done
     # the wrapper's names on PATH
     for l in "$LOCAL_BIN/bw" "$ALT_DIR/bw"; do
@@ -247,28 +278,12 @@ for f in bw-wrapper.sh "${HELPERS[@]}"; do
     [ "$(sha "$REPO_ROOT/$f")" = "${WANT[$f]}" ] \
         || { echo "  ERROR: $f differs from commit $COMMIT: nothing installed" >&2; exit 1; }
 done
-PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
-PATH_MARKER_END="# <<< vault-gate PATH <<<"
-RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
 # every directory something is written in or removed from, then every file that is rewritten: a link there is refused,
 # never followed. All of it before the first change.
 for dir in "$HOME" "$CONFIG_DIR" "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN"; do
     chain_safe "$dir" || { echo "  nothing installed" >&2; exit 1; }
 done
 no_link() { [ ! -L "$1" ] || { echo "  ERROR: $1 is a symlink, and install would write it: nothing installed" >&2; exit 1; }; }
-PATH_SNIPPET="$PATH_MARKER_BEGIN
-case \"\$PATH\" in
-    \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*|\"\$HOME/.local/share/vault-gate/bin:\"*) ;;
-    *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;;
-esac
-$PATH_MARKER_END"
-# rc_wanted FILE: its content with the one current block at the end (an older block, or one that a later line could
-# overtake, is taken out first)
-rc_wanted() {
-    local body
-    body="$(awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1")"
-    printf '%s\n\n%s\n' "$body" "$PATH_SNIPPET"
-}
 # a wrapper name that is not ours would be what runs: refused, rather than installing beside it and reporting success
 if [ -e "$LOCAL_BIN/bw" ] || [ -L "$LOCAL_BIN/bw" ]; then
     LINKED=""
@@ -277,6 +292,11 @@ if [ -e "$LOCAL_BIN/bw" ] || [ -L "$LOCAL_BIN/bw" ]; then
         || { echo "  ERROR: $LOCAL_BIN/bw is not vault-gate's (${LINKED:-a file}): move it away, then run again. nothing installed" >&2; exit 1; }
 fi
 no_link "$CONFIG_FILE"
+# every script reads it: a config others can write is refused
+if [ -e "$CONFIG_FILE" ]; then
+    (( (8#$(stat -c %a -- "$CONFIG_FILE") & 8#022) == 0 )) \
+        || { echo "  ERROR: $CONFIG_FILE is writable by others: 'chmod go-w $CONFIG_FILE', then run again. nothing installed" >&2; exit 1; }
+fi
 [ -n "${VAULT_GATE_NO_HOOK:-}" ] || no_link "$SETTINGS"
 for rcfile in "${RC_FILES[@]}"; do
     [ -f "$rcfile" ] || continue
@@ -294,7 +314,7 @@ if [ -e "$ALT_DIR/bw" ] || [ -L "$ALT_DIR/bw" ]; then
 fi
 # Neither the copy nor the link may sit in a folder Syncthing shares, as this host's own config lists them. No config
 # means the folders are unknown: refused, unless VAULT_GATE_SYNC_ROOTS_OK=<reason> says why that is right here.
-SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" ${ALT:+"$ALT"})"
+SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$CONFIG_DIR" ${ALT:+"$ALT"})"
 if [ "$SHARED" = shared ] && [ -n "${VAULT_GATE_REPOINT_SHARED:-}" ]; then
     hosts_ready || { echo "  REPOINT refused: run install.sh on the hosts above first. nothing installed" >&2; exit 1; }
 fi
@@ -308,6 +328,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
 # file    — plaintext file in $XDG_RUNTIME_DIR (mode 700, RAM-backed, not on disk)
 STORAGE=keyring
 EOF
+    chmod 644 "$CONFIG_FILE"   # whatever the umask: a config others can write is refused
     echo "  created $CONFIG_FILE (STORAGE=keyring)"
 else
     echo "  config exists at $CONFIG_FILE (not overwritten)"

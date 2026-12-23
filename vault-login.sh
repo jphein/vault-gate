@@ -10,7 +10,33 @@ BW="$HOME/.npm-global/bin/bw"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 SESSION_FILE="$RUNTIME_DIR/bw-session-token"
 CFG="$HOME/.config/vault-gate/config"; STORAGE="keyring"; LANE_HOST=0
-[ -r "$CFG" ] && . "$CFG" 2>/dev/null || true
+# >>> vg_config (the same text in every script that reads the config; tests/install.sh compares them)
+# vg_config FILE: KEY=value lines read as data. Nothing in the file is run or expanded; other lines and keys are
+# ignored; a desktop that is not a plain host name is dropped (it becomes an ssh argument).
+vg_config() {
+    local line key val word hosts
+    [ -f "$1" ] && [ -r "$1" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(STORAGE|LANE_HOST|REMOTE_DESKTOPS|REMOTE_DESKTOP|VAULT_EMAIL|VAULT_SERVER)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}" val="${BASH_REMATCH[3]}"
+        if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] || [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        else
+            val="${val%%[[:space:]]#*}"
+            val="${val%"${val##*[![:space:]]}"}"
+        fi
+        if [[ "$key" == REMOTE_DESKTOP* ]]; then
+            hosts=""
+            while IFS= read -r -d ' ' word; do
+                [[ ! "$word" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*$ ]] || hosts+="${hosts:+ }$word"
+            done <<<"$val "
+            val="$hosts"
+        fi
+        printf -v "$key" '%s' "$val"
+    done < "$1"
+}
+# <<< vg_config
+vg_config "$CFG"
 command -v secret-tool >/dev/null 2>&1 || STORAGE="file"
 EMAIL="${VAULT_EMAIL:-}"; SERVER="${VAULT_SERVER:-}"
 [ "$LANE_HOST" = 1 ] && { echo "no vault on this host ($(hostname)): lane hosts never log in"; sleep 4; exit 2; }
