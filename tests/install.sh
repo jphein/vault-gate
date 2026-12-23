@@ -355,7 +355,7 @@ check "--check: no hook at all is drift" '[ $RC -eq 1 ] && grep -q "no vault-gat
 newhome chkshared; synced; old_links; inenv install.sh
 # the shared settings.json carries the shared-links form of the hook, as install.sh --print-hook shared prints it
 bash "$T/repo/install.sh" --print-hook shared > "$T/shared.cmd"
-python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n")}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"
+python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":130000}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"
 inenv_check
 check "--check: shared links awaiting the repoint are PENDING, not drift and not green" '[ $RC -eq 3 ] && grep -q "^PENDING shared links still point into the checkout: rollout pending" "$T/out" && ! grep -q "^DRIFT" "$T/out"'
 fleet; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; flip; inenv_check
@@ -363,6 +363,7 @@ check "--check after the repoint: exit 0" '[ $RC -eq 0 ] && ! grep -qE "^(DRIFT|
 
 # --- installing from another clone than the one today's links point into --------------------------------------
 legacy() { newhome "$1"; synced; local U="$H/Projects/vault-gate" f; mkdir -p "$H/.claude/scripts" "$H/.local/share/vault-gate/bin"
+  mkdir -p "$U"; for f in $HELPERS bw-wrapper.sh; do cp "$T/repo/$f" "$U/$f"; done   # that clone, at HEAD
   for f in $HELPERS; do ln -s "$U/$f" "$H/.claude/scripts/$f"; done
   ln -s "$U/bw-wrapper.sh" "$H/.claude/scripts/bw"; ln -s "$U/bw-wrapper.sh" "$LINK"; ln -s "$U/bw-wrapper.sh" "$H/.local/share/vault-gate/bin/bw"; }
 legacy elsewhere; hooked
@@ -709,4 +710,68 @@ clean chkmatcher; sethook Write; inenv_check
 check "--check: the exact command under a non-Bash matcher is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*matcher .Write., not Bash" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
 clean chkexact; inenv_check
 check "--check: the exact command under Bash is ok" '[ $RC -eq 0 ] && grep -q "^ok    hook in .*the command install.sh writes" "$T/out"'
+
+# --- #36 r4 #1: the rc verdict is measured: real shells (-ic, -lc, -lic), a decoy bw first on PATH --------------------
+check "--check: the measured verdict is reported" 'grep -q "^ok    bash -ic, -lc and -lic .*(measured)" "$T/out"'
+evalret() { cat <<'RC'
+export PATH="$HOME/.npm-global/bin:$PATH"
+eval "$(printf '\162\145\164\165\162\156')"
+RC
+}
+newhome r4eval; mkdir -p "$H/.npm-global/bin"; printf '#!/bin/sh\n' > "$H/.npm-global/bin/bw"; chmod 755 "$H/.npm-global/bin/bw"
+evalret > "$H/.bashrc"; cp "$H/.bashrc" "$T/r4eval.before"; inenv install.sh
+check "install: a return built at run time (eval of printf-encoded text) is caught by measuring: refused, untouched" '[ $RC -ne 0 ] && grep -q "bash -ic .*npm-global/bin/bw, not ~/.local/bin/bw" "$T/out" && untouched && cmp -s "$H/.bashrc" "$T/r4eval.before"'
+rcclean chkr4eval; mkdir -p "$H/.npm-global/bin"; printf '#!/bin/sh\n' > "$H/.npm-global/bin/bw"; chmod 755 "$H/.npm-global/bin/bw"; evalret >> "$H/.bashrc"; inenv_check
+check "--check: the same appended to an installed .bashrc is unsupported (measured)" '[ $RC -eq 1 ] && grep -q "^UNSUPPORTED bash -ic .*npm-global/bin/bw" "$T/out"'
+newhome r4alias; printf 'alias bw=true\n' > "$H/.bashrc"; inenv install.sh
+check "install: a bw alias in .bashrc is refused (measured), untouched" '[ $RC -ne 0 ] && grep -q "bash -ic .*runs alias" "$T/out" && untouched'
+newhome r4exec; printf 'exec /bin/true\n' > "$H/.bashrc"; inenv install.sh
+check "install: a .bashrc that execs away gives no answer: refused, untouched" '[ $RC -ne 0 ] && grep -q "printed no answer" "$T/out" && untouched'
+printf 'PATH="%s:$PATH"\n' "$T/realcli" > "$T/r4benv"; newhome r4benv; inenv install.sh BASH_ENV="$T/r4benv"
+check "install: a BASH_ENV that puts the real CLI first is refused (measured), untouched" '[ $RC -ne 0 ] && grep -q "bash -c with BASH_ENV=.*realcli/bw" "$T/out" && untouched'
+newhome r4benvok; printf '. "$HOME/.bashrc"\n' > "$T/r4benvok"; inenv install.sh BASH_ENV="$T/r4benvok"
+check "install: a BASH_ENV that reads .bashrc passes (the first block runs before any return)" '[ $RC -eq 0 ]'
+
+# --- #36 r4 #2: the shared form needs both its links, leading to verified copies; pending only on HEAD's files -------
+sharedhook() { bash "$T/repo/install.sh" --print-hook shared > "$T/shared.cmd"
+  python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":130000}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"; }
+repointed() { newhome "$1"; synced; old_links; inenv install.sh; sharedhook; fleet; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; flip; }
+repointed r4sh; inenv_check
+check "--check: shared form, links repointed to verified copies: ok" '[ $RC -eq 0 ] && grep -q "^ok    hook in $H/.claude/settings.json: .*shared-links form, under Bash, its links leading to verified copies" "$T/out"'
+rm "$H/.claude/scripts/vault-gate-match.py"; inenv_check
+check "--check: shared form with its matcher link missing is drift, not ok" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/scripts/vault-gate-match.py is missing" "$T/out" && grep -q "^DRIFT hook in $H/.claude/settings.json runs .*not both good" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+repointed r4shgate; rm "$H/.claude/scripts/vault-gate.sh"; inenv_check
+check "--check: shared form with its gate link missing is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/scripts/vault-gate.sh is missing" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+repointed r4shbad; echo x >> "$(L)/vault-gate-match.py"; inenv_check
+check "--check: shared form whose link leads to a copy that fails its hash is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/scripts/vault-gate-match.py links to .*did not pass" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+legacy r4legmod; hooked; sharedhook; echo x >> "$H/Projects/vault-gate/vault-gate.sh"; inenv_check
+check "--check: a pending link to a checkout file that is not HEAD's is drift, not pending" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/scripts/vault-gate.sh links to .*not HEAD" "$T/out"'
+legacy r4leggone; hooked; sharedhook; rm "$H/Projects/vault-gate/vault-gate-match.py"; inenv_check
+check "--check: a pending link whose checkout file is gone is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/scripts/vault-gate-match.py links to" "$T/out"'
+legacy r4legok; hooked; sharedhook; inenv_check
+check "--check: pending links on HEAD's files, shared hook: exit 3, the hook pending, not ok" '[ $RC -eq 3 ] && grep -q "^PENDING hook in $H/.claude/settings.json" "$T/out" && ! grep -q "^DRIFT" "$T/out" && ! grep -q "^ok    hook in $H/.claude/settings.json" "$T/out"'
+
+# --- #36 r4 #3: the whole hook entry is judged (type, async, timeout), and settings that turn hooks off are drift -----
+setentry() { python3 -I -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); h=s["hooks"]["PreToolUse"][0]["hooks"][0]; h.update(json.loads(sys.argv[2])); json.dump(s,open(p,"w"))' "$H/.claude/settings.local.json" "$1"; }
+setkey() { python3 -I -c 'import json,os,sys; p=sys.argv[1]; s=json.load(open(p)) if os.path.exists(p) else {}; s[sys.argv[2]]=json.loads(sys.argv[3]); json.dump(s,open(p,"w"))' "$@"; }
+clean r4prompt; setentry '{"type":"prompt"}'; inenv_check
+check "--check: the exact command as a prompt hook is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*its entry is .*prompt" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+clean r4async; setentry '{"async":true}'; inenv_check
+check "--check: the exact command as an async hook is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*its entry is .*async" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+clean r4timeout; setentry '{"timeout":5}'; inenv_check
+check "--check: the exact command with a 5 s timeout is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*its entry is .*\"timeout\": 5" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+clean r4disg; setkey "$H/.claude/settings.json" disableAllHooks true; inenv_check
+check "--check: disableAllHooks in settings.json is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/settings.json sets disableAllHooks" "$T/out"'
+clean r4disl; setkey "$H/.claude/settings.local.json" disableAllHooks true; inenv_check
+check "--check: disableAllHooks in settings.local.json is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.claude/settings.local.json sets disableAllHooks" "$T/out"'
+clean r4disx; setkey "$T/r4extra.json" disableAllHooks 1
+env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" VAULT_GATE_EXTRA_SETTINGS="$T/r4extra.json" bash "$T/repo/install.sh" --check > "$T/out" 2>&1; RC=$?
+check "--check: a truthy disableAllHooks in a further settings file is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $T/r4extra.json sets disableAllHooks" "$T/out"'
+clean r4disoff; setkey "$H/.claude/settings.json" disableAllHooks false; inenv_check
+check "--check: disableAllHooks false changes nothing" '[ $RC -eq 0 ]'
+# self-review: two more ways the checks pass while the protection is off
+clean r4zsh; SHELL=/bin/zsh inenv_check
+check "--check: a SHELL that is not bash is drift (its start files are not measured)" '[ $RC -eq 1 ] && grep -q "^DRIFT SHELL is ./bin/zsh., not bash" "$T/out"'
+clean r4ccdir; CLAUDE_CONFIG_DIR="$T/elsewhere" inenv_check
+check "--check: a CLAUDE_CONFIG_DIR other than ~/.claude is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT CLAUDE_CONFIG_DIR is $T/elsewhere" "$T/out"'
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

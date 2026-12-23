@@ -26,6 +26,9 @@ HOOK
 hook_cmd() { printf '%s\n' "${HOOK_TEMPLATE//@DIR@/$1}"; }
 HOOK_INSTALLED="$(hook_cmd '$HOME/.local/lib/vault-gate')"
 HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
+# the whole hook entry is {"type": "command", "command": <one of the two>, "timeout": HOOK_TIMEOUT}: a synchronous command
+# hook (no "async"), with a timeout (seconds) longer than the gate's unlock wait, so Claude Code never cuts it short
+HOOK_TIMEOUT=130000
 if [ "$MODE" = print ]; then
     case "${2:-}" in
         "") printf '%s\n' "$HOOK_INSTALLED" ;;
@@ -282,6 +285,56 @@ rc_unsupported() {
             exit 1
         }' "$1"
 }
+# rc_resolves HOMEDIR: the verdict, measured rather than parsed (rc_unsupported is only a fast first filter: a 'return'
+# can be built at run time). Real bash shells start from HOMEDIR's files, interactive, login, and both (and non-
+# interactive with BASH_ENV when the caller has one), in a bare environment whose PATH starts with a decoy directory
+# holding a bw of its own. In every shape `command -v bw` must name HOMEDIR/.local/bin/bw or $LOCAL_BIN/bw. Only
+# `command -v`: nothing it finds is run. A shell that prints no answer (it exits, execs, fails or hangs before the
+# command) fails too. Prints why and returns 1 on the first shape that fails.
+rc_resolves() (
+    home="$1"
+    sh="$(command -v bash)" && to="$(command -v timeout)" \
+        || { echo "bash or timeout is not on PATH, so which bw a shell runs cannot be measured"; exit 1; }
+    w="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/.vault-gate-rc.XXXXXX")" || { echo "no directory to measure in"; exit 1; }
+    trap 'rm -rf -- "$w"' EXIT
+    mkdir "$w/decoy" && printf '#!/bin/sh\nexit 97\n' > "$w/decoy/bw" && chmod 755 "$w/decoy/bw" || exit 1
+    me="$(id -un)"
+    for shape in -ic -lc -lic ${BASH_ENV:+bash-env}; do
+        if [ "$shape" = bash-env ]; then extra=("BASH_ENV=$BASH_ENV"); flag=-c; label="bash -c with BASH_ENV=$BASH_ENV"
+        else extra=(); flag="$shape"; label="bash $shape"; fi
+        out="$(cd / && "$to" -k 2 20 env -i HOME="$home" USER="$me" LOGNAME="$me" TERM=dumb PATH="$w/decoy:/usr/bin:/bin" \
+            "${extra[@]}" "$sh" "$flag" 'printf "\nvault-gate-resolved:%s\n" "$(command -v bw)"' </dev/null 2>/dev/null)" || true
+        got="$(sed -n 's/^vault-gate-resolved://p' <<<"$out" | tail -n 1)"
+        case "$got" in
+            "$home/.local/bin/bw"|"$LOCAL_BIN/bw") ;;
+            "") echo "$label (starting from $home's files) printed no answer: it exited, exec'd, failed or hung before running a command, so which bw it runs is unknown"; exit 1 ;;
+            *) echo "$label (starting from $home's files) runs $got, not ~/.local/bin/bw: something in those files puts another directory first or defines bw"; exit 1 ;;
+        esac
+    done
+)
+# rc_farm DIR: a throwaway HOME for rc_resolves before anything is written: the rc files as install would write them;
+# every other entry of $HOME, of ~/.local and of ~/.local/bin a link to the real one; a stand-in bw (never run)
+rc_farm() {
+    local d="$1" e
+    for e in "$HOME"/* "$HOME"/.[!.]* "$HOME"/..?*; do
+        [ -e "$e" ] || [ -L "$e" ] || continue
+        case "${e##*/}" in .bashrc|.profile|.bash_profile|.bash_login|.local) continue ;; esac
+        ln -s -- "$e" "$d/${e##*/}"
+    done
+    mkdir -p "$d/.local/bin"
+    for e in "$HOME/.local"/* "$HOME/.local"/.[!.]* "$HOME/.local"/..?*; do
+        [ -e "$e" ] || [ -L "$e" ] || continue
+        [ "${e##*/}" != bin ] || continue
+        ln -s -- "$e" "$d/.local/${e##*/}"
+    done
+    for e in "$LOCAL_BIN"/* "$LOCAL_BIN"/.[!.]* "$LOCAL_BIN"/..?*; do
+        [ -e "$e" ] || [ -L "$e" ] || continue
+        [ "${e##*/}" != bw ] || continue
+        ln -s -- "$e" "$d/.local/bin/${e##*/}"
+    done
+    printf '#!/bin/sh\nexit 97\n' > "$d/.local/bin/bw"; chmod 755 "$d/.local/bin/bw"
+    for e in "${RC_FILES[@]}"; do rc_wanted "$e" > "$d/${e##*/}"; done
+}
 # --- --check: one line per thing, nothing written, nothing that is hashed is run -------------------------------------
 if [ "$MODE" = check ]; then
     drift=0; pending=()
@@ -338,6 +391,18 @@ if [ "$MODE" = check ]; then
         elif rc_current "$rcfile"; then good "$rcfile: the current PATH block, first and last"
         else wrong "$rcfile: the vault-gate PATH block is missing, old, or not both first and last (run install.sh)"; fi
     done
+    # the verdict: real shells started from these files, measured
+    if why="$(rc_resolves "$HOME")"; then good "bash -ic, -lc and -lic started from $HOME's files all run $LOCAL_BIN/bw (measured)"
+    else echo "UNSUPPORTED $why"; drift=1; fi
+    # Claude Code runs commands in $SHELL: only bash's start files are measured above
+    case "${SHELL:-}" in
+        */bash) ;;
+        *) wrong "SHELL is '${SHELL:-unset}', not bash: only bash's start files are measured, so which bw its shells run is unknown" ;;
+    esac
+    # and reads its settings from CLAUDE_CONFIG_DIR when that is set: the hook below would not be the one it runs
+    if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ "${CLAUDE_CONFIG_DIR%/}" != "$HOME/.claude" ]; then
+        wrong "CLAUDE_CONFIG_DIR is $CLAUDE_CONFIG_DIR: Claude Code reads its settings there, not from $HOME/.claude where the hook is checked"
+    fi
     # the wrapper's names on PATH
     for l in "$LOCAL_BIN/bw" "$ALT_DIR/bw"; do
         [ "$l" = "$LOCAL_BIN/bw" ] || [ -e "$l" ] || [ -L "$l" ] || continue
@@ -352,39 +417,67 @@ if [ "$MODE" = check ]; then
     for f in "$HOME/.claude/settings.json" "$SETTINGS"; do
         [ ! -e "$f" ] || safe_file "$f" || wrong "$f is not a file of root's or yours that only its owner can write"
     done
+    # every link must be there and lead to a copy that passed above. The one other state, rollout pending (exit 3): a
+    # synced ~/.claude whose link still names the checkout's file, and that file is HEAD's.
+    declare -A LINKED=()
     for n in "${NAMES[@]}"; do
         l="$CLAUDE_SCRIPTS/$n"
-        [ -e "$l" ] || [ -L "$l" ] || continue
-        owned "$l" || wrong "$l is owned by neither root nor this user"
+        if [ ! -e "$l" ] && [ ! -L "$l" ]; then
+            # bw there is only ever an older setup's, moved along (install never creates it); the helpers are what a
+            # shared hook runs, and the gate runs the others from its own directory
+            [ "$n" = bw ] || wrong "$l is missing (install.sh creates it; a hook in a shared settings.json runs it)"
+            continue
+        fi
+        owned "$l" || { wrong "$l is owned by neither root nor this user"; continue; }
         to="$(readlink "$l" 2>/dev/null || true)"
-        if [ "$to" = "$INSTALL_DIR/$n" ]; then good "$l -> the installed copy"
-        elif [ "$SHARED" = shared ] && from_checkout "$to" "$(source_of "$n")"; then pending+=("$n")
+        src="$(source_of "$n")"
+        if [ "$to" = "$INSTALL_DIR/$n" ] && [ "${VERIFIED[$n]:-}" = 1 ]; then good "$l -> the installed copy"; LINKED[$n]=ok
+        elif [ "$to" = "$INSTALL_DIR/$n" ]; then wrong "$l links to $to, which did not pass its checks above"
+        elif [ "$SHARED" = shared ] && from_checkout "$to" "$src" && [ -f "$to" ] && [ ! -L "$to" ] \
+            && [ "$(sha "$to")" = "$(head_sha "$n")" ]; then pending+=("$n"); LINKED[$n]=pending
+        elif [ "$SHARED" = shared ] && from_checkout "$to" "$src"; then wrong "$l links to $to in the checkout, which is not HEAD's $src"
         else wrong "$l does not link to the installed copy (${to:-not a link})"; fi
     done
     # every vault-gate hook in either settings file: only the exact command install writes (or its shared-links form),
     # under the Bash matcher, is good; the installed form also needs both copies it runs to have passed above. Any other
     # command that mentions vault-gate is drift, with the paths it names.
-    named="$(python3 -I - "$HOME" "$HOOK_INSTALLED" "$HOOK_SHARED" "$HOME/.claude/settings.json" "$SETTINGS" <<'PYEOF'
+    # Claude Code merges these: the user's settings.json and settings.local.json, and the machine's managed settings,
+    # where "disableAllHooks" (any of them) or "allowManagedHooksOnly" (managed) turns every hook here off.
+    # VAULT_GATE_EXTRA_SETTINGS adds one more file to read; it never replaces one.
+    MANAGED=/etc/claude-code/managed-settings.json
+    named="$(python3 -I - "$HOME" "$HOOK_INSTALLED" "$HOOK_SHARED" "$HOOK_TIMEOUT" "$MANAGED" \
+        "$HOME/.claude/settings.json" "$SETTINGS" "$MANAGED" ${VAULT_GATE_EXTRA_SETTINGS:+"$VAULT_GATE_EXTRA_SETTINGS"} <<'PYEOF'
 import json, os, re, sys
 
-home, want_installed, want_shared = sys.argv[1:4]
+home, want_installed, want_shared, timeout, managed = sys.argv[1:6]
+want_entry = lambda command: {"type": "command", "command": command, "timeout": int(timeout)}
 def clean(x):
     return re.sub(r"[\t\n\r]", " ", str(x))
-for path in sys.argv[4:]:
-    if not os.path.exists(path):
+for path in dict.fromkeys(sys.argv[6:]):
+    if not os.path.lexists(path):
         continue
     try:
         with open(path) as f:
-            entries = json.load(f).get("hooks", {}).get("PreToolUse", [])
-        pairs = [(e.get("matcher", ""), h.get("command", "")) for e in entries for h in e.get("hooks", [])]
+            s = json.load(f)
+        for key in ("disableAllHooks",) + (("allowManagedHooksOnly",) if path == managed else ()):
+            if key in s and s[key] is not False:
+                print(f"{path}\tdisabled\t-\t{key}")
+        entries = s.get("hooks", {}).get("PreToolUse", [])
+        pairs = [(e.get("matcher", ""), h) for e in entries for h in e.get("hooks", [])]
+        [h.get("command", "") for _, h in pairs]
     except (OSError, ValueError, AttributeError, TypeError):
         print(f"{path}\tunreadable\t-\t-")
         continue
-    for matcher, command in pairs:
+    for matcher, h in pairs:
+        command = h.get("command", "")
         if not isinstance(command, str) or "vault-gate" not in command:
             continue
         if command in (want_installed, want_shared):
-            print(f"{path}\t{'installed' if command == want_installed else 'shared'}\t{clean(matcher)}\t-")
+            if h == want_entry(command):
+                print(f"{path}\t{'installed' if command == want_installed else 'shared'}\t{clean(matcher)}\t-")
+            else:
+                extra = {k: v for k, v in h.items() if k != "command"}
+                print(f"{path}\tentry\t{clean(matcher)}\t{clean(json.dumps(extra, sort_keys=True))}")
             continue
         found = [t for t in re.findall(r"""[^\s"'=;|&()<>]+""", command)
                  if "/" in t and ("/vault-gate/" in t or re.fullmatch(r"vault-[a-z-]+\.(sh|py)", t.rsplit("/", 1)[1]))]
@@ -398,14 +491,23 @@ PYEOF
         [ -n "$from" ] || continue
         case "$kind" in
             unreadable) wrong "hook: $from cannot be read" ;;
+            disabled) wrong "$from sets $t: Claude Code runs no hook of these settings, so the gate never runs" ;;
             other) wrong "hook in $from names $t, and is not the command install.sh writes (install.sh --print-hook)" ;;
+            entry) wrong "hook in $from has the command install.sh writes, but its entry is $t, not {\"type\": \"command\", \"timeout\": $HOOK_TIMEOUT} (a prompt or async hook, or a short timeout, does not block)" ;;
             *)
                 if [ "$m" != Bash ]; then wrong "hook in $from is the vault-gate command under matcher '$m', not Bash: it never runs for a Bash call"
-                elif [ "$kind" = shared ]; then good "hook in $from: the command install.sh writes, shared-links form, under Bash (the links are judged above)"
+                elif [ "$kind" = shared ]; then
+                    if [ "${LINKED[vault-gate.sh]:-}" = ok ] && [ "${LINKED[vault-gate-match.py]:-}" = ok ]; then
+                        good "hook in $from: the command install.sh writes, shared-links form, under Bash, its links leading to verified copies"
+                    elif [ -n "${LINKED[vault-gate.sh]:-}" ] && [ -n "${LINKED[vault-gate-match.py]:-}" ]; then
+                        echo "PENDING hook in $from: the shared-links form, its links still on HEAD's files in the checkout"
+                    else wrong "hook in $from runs $CLAUDE_SCRIPTS/vault-gate.sh and vault-gate-match.py, and those links are not both good (above)"; fi
                 elif [ "${VERIFIED[vault-gate.sh]:-}" = 1 ] && [ "${VERIFIED[vault-gate-match.py]:-}" = 1 ]; then good "hook in $from: the command install.sh writes, under Bash, running verified copies"
                 else wrong "hook in $from runs $INSTALL_DIR/vault-gate.sh and vault-gate-match.py, which did not both pass their checks"; fi ;;
         esac
     done <<<"$(sort -u <<<"$named")"
+    # and at least one hook that would block: a settings file with only drift, or none, is no protection
+    grep -qE $'\t(installed|shared)\tBash\t' <<<"$named" || wrong "no settings file carries the hook as install.sh writes it, under Bash"
     if [ "${#pending[@]}" -gt 0 ]; then
         echo "PENDING shared links still point into the checkout: rollout pending (${pending[*]})"
     fi
@@ -455,6 +557,14 @@ for rcfile in "${RC_FILES[@]}"; do
     fi
     rc_current "$rcfile" || no_link "$rcfile"   # one that needs no change is only read; a missing one is created
 done
+# measured before anything is written: real shells started from the rc files as install would write them
+why=""; RCW="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/.vault-gate-home.XXXXXX")"
+if ! rc_farm "$RCW" || ! why="$(rc_resolves "$RCW")"; then
+    rm -rf -- "${RCW:?}"
+    echo "  ERROR: with the PATH blocks written, ${why:-a throwaway copy of HOME could not be built} (unsupported). nothing installed" >&2
+    exit 1
+fi
+rm -rf -- "${RCW:?}"
 ALT=""
 if [ -e "$ALT_DIR/bw" ] || [ -L "$ALT_DIR/bw" ]; then
     ALT="$ALT_DIR"
@@ -617,7 +727,7 @@ fi
 
 # -I and a quoted heredoc: nothing from the current directory or the caller's Python settings runs, and no path is
 # pasted into the program
-[ "$SETTINGS" = /dev/null ] || python3 -I - "$SETTINGS" "$HOOK_INSTALLED" <<'PYEOF'
+[ "$SETTINGS" = /dev/null ] || python3 -I - "$SETTINGS" "$HOOK_INSTALLED" "$HOOK_TIMEOUT" <<'PYEOF'
 import json, os, shutil, sys, tempfile
 
 p = sys.argv[1]
@@ -652,7 +762,7 @@ bash_entry["hooks"] = [
 bash_entry["hooks"].append({
     "type": "command",
     "command": hook_cmd,
-    "timeout": 130000,
+    "timeout": int(sys.argv[3]),
 })
 
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".vault-gate.")
@@ -664,6 +774,12 @@ os.replace(tmp, p)
 
 print(f"  registered PreToolUse-Bash vault-gate hook in {p}")
 PYEOF
+
+# and measured again, from the real files
+if ! why="$(rc_resolves "$HOME")"; then
+    echo "  ERROR: installed, but $why. install.sh --check shows the rest" >&2
+    exit 1
+fi
 
 echo ""
 echo ">>> Installed."
