@@ -348,7 +348,8 @@ rc_scan() {
 # accepted by VAULT_GATE_RC_UNSCANNED_OK) and returns 0
 rc_scan_verdict() {
     local found sub uns
-    found="$(for e in "${RC_FILES[@]}"; do rc_scan "$e"; done)"
+    # a file two rc files read (.profile sourcing .bashrc) is reported once per line
+    found="$(for e in "${RC_FILES[@]}"; do rc_scan "$e"; done | awk '!seen[$0]++')"
     # the first eight of a kind, then a count per file (a completion file can hold thousands)
     list() { awk -F'\t' -v k="$1" '$1 == k { n++; f = $2; sub(/:[0-9]+$/, "", f); if (!(f in per)) order[++m] = f; per[f]++
             if (n <= 8) printf "%s%s (%s)", (n > 1 ? ", " : ""), $2, $3 }

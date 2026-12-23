@@ -892,4 +892,6 @@ rcclean chkrc2; printf '\n%s\nexport X=1\n%s\n' "$BEGIN" "# <<< vault-gate PATH 
 check "--check: a second block further down is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc: the vault-gate PATH block is missing, old, or not first" "$T/out"'
 newhome r5many; for i in $(seq 1 12); do echo 'eval "$X"'; done > "$H/.bashrc"; inenv install.sh
 check "install: twelve unread lines are named eight at a time, then counted per file" '[ $RC -ne 0 ] && grep -q "\.bashrc:8 (eval), and 4 more: $H/.bashrc 12 in all\. " "$T/out" && ! grep -q "\.bashrc:9 (eval)" "$T/out" && untouched'
+newhome r5dup; printf 'eval "$X"\n' > "$H/.bashrc"; printf '. "$HOME/.bashrc"\n' > "$H/.profile"; inenv install.sh
+check "install: a .bashrc that .profile also reads is reported once per line" '[ $RC -ne 0 ] && [ "$(grep -o "\.bashrc:1 (eval)" "$T/out" | wc -l)" = 1 ] && untouched'
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
