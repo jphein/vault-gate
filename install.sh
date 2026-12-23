@@ -132,6 +132,14 @@ ALT_DIR="$HOME/.local/share/vault-gate/bin"
 LEGACY_ROOT="$HOME/Projects/vault-gate"
 # from_checkout LINK_TARGET SOURCE: it is this checkout's SOURCE, or the usual one's
 from_checkout() { [ "$1" = "$REPO_ROOT/$2" ] || [ "$1" = "$(realpath -m "$REPO_ROOT/$2")" ] || [ "$1" = "$LEGACY_ROOT/$2" ]; }
+# the health check reads the cached session token, so it too runs from copies: the scripts beside the others, and its
+# units as files of their own (no ~/.claude link names these, so they take no part in the shared repoint)
+TIMED=(check-cli-state.sh cli-lock.sh)
+UNIT_DIR="$HOME/.config/systemd/user"
+UNITS=(vault-cli-state.service vault-cli-state.timer)
+UNIT_EXEC='ExecStart=/usr/bin/bash %h/.local/lib/vault-gate/check-cli-state.sh'
+WANTS="$UNIT_DIR/timers.target.wants/vault-cli-state.timer"
+DROPINS=("$UNIT_DIR/vault-cli-state.service.d" "$UNIT_DIR/vault-cli-state.timer.d")
 # every host that shares ~/.claude and uses the vault; the shared links move only when each has the copies
 VAULT_HOSTS=(familiar katana serialhub)
 NAMES=(bw "${HELPERS[@]}")
@@ -190,13 +198,13 @@ if [ "$MODE" = check ]; then
     drift=0; pending=()
     good() { echo "ok    $1"; }
     wrong() { echo "DRIFT $1"; drift=1; }
-    SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$CONFIG_DIR")" || { wrong "synced folders: see the error above"; SHARED=""; }
+    SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$CONFIG_DIR" "$UNIT_DIR")" || { wrong "synced folders: see the error above"; SHARED=""; }
     # bits FILE|DIR NEEDED: the owner has the NEEDED bits and nobody else can write
     bits() { local m; m="$(stat -c %a -- "$1")" && (( (8#$m & 8#022) == 0 && (8#$m & 8#$2) == 8#$2 )) \
         || { wrong "$1 has mode ${m:-unknown} (needs $2 for its owner and no group or world write)"; return 1; }; }
     if chain_safe "$INSTALL_DIR"; then good "$INSTALL_DIR: no link or foreign-writable directory on the way"
     else wrong "$INSTALL_DIR: see the error above"; fi
-    for n in "${NAMES[@]}"; do
+    for n in "${NAMES[@]}" "${TIMED[@]}"; do
         f="$INSTALL_DIR/$n"; want="$(head_sha "$n")"
         if [ -L "$f" ]; then wrong "$f is a link"
         elif [ ! -f "$f" ]; then wrong "$f is missing"
@@ -209,6 +217,23 @@ if [ "$MODE" = check ]; then
         if [ -L "$CONFIG_FILE" ]; then wrong "$CONFIG_FILE is a link"
         elif [ -e "$CONFIG_FILE" ]; then bits "$CONFIG_FILE" 400 || true; fi
     else wrong "$CONFIG_DIR: see the error above"; fi
+    # the health check's units: regular files, as committed, running the installed copy and nothing else
+    if chain_safe "$UNIT_DIR"; then good "$UNIT_DIR: no link or foreign-writable directory on the way"
+    else wrong "$UNIT_DIR: see the error above"; fi
+    for u in "${UNITS[@]}"; do
+        p="$UNIT_DIR/$u"
+        if [ -L "$p" ]; then wrong "$p is a link ($(readlink "$p"))"; continue; fi
+        if [ ! -f "$p" ]; then wrong "$p is missing"; continue; fi
+        runs="$(grep -E '^[[:space:]]*Exec' "$p" || true)"
+        if [ "$u" = vault-cli-state.service ] && [ "$runs" != "$UNIT_EXEC" ]; then wrong "$p runs '$runs', not the installed copy"
+        elif [ "$(sha "$p")" != "$(head_sha "systemd/$u")" ]; then wrong "$p differs from HEAD systemd/$u"
+        elif bits "$p" 400; then good "$p"; fi
+    done
+    for d in "${DROPINS[@]}"; do [ ! -e "$d" ] && [ ! -L "$d" ] || wrong "$d: a drop-in can change what the unit runs"; done
+    if [ -e "$WANTS" ] || [ -L "$WANTS" ]; then
+        [ "$(readlink "$WANTS" 2>/dev/null || true)" = "$UNIT_DIR/vault-cli-state.timer" ] \
+            || wrong "$WANTS does not link to the installed timer ($(readlink "$WANTS" 2>/dev/null || echo 'not a link'))"
+    fi
     # the PATH block: what install would write, so an old, missing or overtaken one is drift
     for rcfile in "${RC_FILES[@]}"; do
         [ -f "$rcfile" ] || continue
@@ -273,7 +298,7 @@ PYEOF
 fi
 
 declare -A WANT
-for f in bw-wrapper.sh "${HELPERS[@]}"; do
+for f in bw-wrapper.sh "${HELPERS[@]}" "${TIMED[@]}" "${UNITS[@]/#/systemd/}"; do
     WANT[$f]="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:$f" | sha256sum | cut -d' ' -f1)"
     [ "$(sha "$REPO_ROOT/$f")" = "${WANT[$f]}" ] \
         || { echo "  ERROR: $f differs from commit $COMMIT: nothing installed" >&2; exit 1; }
@@ -312,9 +337,30 @@ if [ -e "$ALT_DIR/bw" ] || [ -L "$ALT_DIR/bw" ]; then
     [ "$to" = "$INSTALLED" ] || from_checkout "$to" bw-wrapper.sh \
         || { echo "  ERROR: $ALT_DIR/bw is not vault-gate's (${to:-a file}), and login shells run it first: nothing installed" >&2; exit 1; }
 fi
+# the units: written only into a plain directory; a link of an older setup (into the checkout) is replaced, any other
+# link refused; a drop-in could put a synced path back, so it is refused too
+chain_safe "$UNIT_DIR" && chain_safe "${WANTS%/*}" || { echo "  nothing installed" >&2; exit 1; }
+for u in "${UNITS[@]}"; do
+    p="$UNIT_DIR/$u"
+    if [ -L "$p" ]; then
+        from_checkout "$(readlink "$p")" "systemd/$u" \
+            || { echo "  ERROR: $p is a link to $(readlink "$p"), not vault-gate's: nothing installed" >&2; exit 1; }
+    elif [ -e "$p" ] && [ ! -f "$p" ]; then
+        echo "  ERROR: $p is not a file: nothing installed" >&2; exit 1
+    fi
+done
+for d in "${DROPINS[@]}"; do
+    [ ! -e "$d" ] && [ ! -L "$d" ] \
+        || { echo "  ERROR: $d is a drop-in that can change what the unit runs: remove it, then run again. nothing installed" >&2; exit 1; }
+done
+if [ -e "$WANTS" ] || [ -L "$WANTS" ]; then
+    to="$(readlink "$WANTS" 2>/dev/null || true)"
+    [ "$to" = "$UNIT_DIR/vault-cli-state.timer" ] || from_checkout "$to" systemd/vault-cli-state.timer \
+        || { echo "  ERROR: $WANTS is not vault-gate's (${to:-a file}): nothing installed" >&2; exit 1; }
+fi
 # Neither the copy nor the link may sit in a folder Syncthing shares, as this host's own config lists them. No config
 # means the folders are unknown: refused, unless VAULT_GATE_SYNC_ROOTS_OK=<reason> says why that is right here.
-SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$CONFIG_DIR" ${ALT:+"$ALT"})"
+SHARED="$(sync_scan "$CLAUDE_SCRIPTS" "$INSTALL_DIR" "$LOCAL_BIN" "$CONFIG_DIR" "$UNIT_DIR" ${ALT:+"$ALT"})"
 if [ "$SHARED" = shared ] && [ -n "${VAULT_GATE_REPOINT_SHARED:-}" ]; then
     hosts_ready || { echo "  REPOINT refused: run install.sh on the hosts above first. nothing installed" >&2; exit 1; }
 fi
@@ -351,8 +397,26 @@ put() {
     printf '%s  %s\n' "${WANT[$1]}" "$2" >> "$rec"
     echo "  installed $INSTALL_DIR/$2"
 }
-for f in "${HELPERS[@]}"; do put "$f" "$f"; done
+for f in "${HELPERS[@]}" "${TIMED[@]}"; do put "$f" "$f"; done
 put bw-wrapper.sh bw
+# the units, renamed into place the same way (a link there is replaced, never written through)
+chain_safe "$UNIT_DIR" create
+for u in "${UNITS[@]}"; do
+    tmp="$(mktemp "$UNIT_DIR/.copy.XXXXXX")"
+    cp "$REPO_ROOT/systemd/$u" "$tmp"
+    chmod 644 "$tmp"
+    [ "$(sha "$tmp")" = "${WANT[systemd/$u]}" ] \
+        || { echo "  ERROR: the copy of systemd/$u does not match commit $COMMIT: install incomplete" >&2; exit 1; }
+    mv -fT "$tmp" "$UNIT_DIR/$u"
+    printf '%s  ../../../.config/systemd/user/%s\n' "${WANT[systemd/$u]}" "$u" >> "$rec"
+    echo "  installed $UNIT_DIR/$u"
+done
+if [ -L "$WANTS" ] && [ "$(readlink "$WANTS")" != "$UNIT_DIR/vault-cli-state.timer" ]; then
+    ln -sfn "$UNIT_DIR/vault-cli-state.timer" "$WANTS"
+    echo "  ln -s $UNIT_DIR/vault-cli-state.timer $WANTS"
+fi
+systemctl --user daemon-reload 2>/dev/null || echo "  run: systemctl --user daemon-reload"
+echo "  health check timer (vault hosts; not enabled here): systemctl --user enable --now vault-cli-state.timer"
 # written aside and renamed over: a link planted at the record's name is replaced, never written through
 chmod 644 "$rec"
 mv -fT "$rec" "$INSTALL_DIR/bw.sha256"

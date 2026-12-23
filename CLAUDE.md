@@ -68,7 +68,7 @@ tail "$XDG_RUNTIME_DIR/vault-gate.log"  # verify hook fired
   - **warn** when the entry is not locked, or the lock was busy past 30 s.
 
   It reads key names and the presence of the active account id, never a value. A host without the CLI writes no line.
-- Deploy order on a vault host: `cli-lock.sh install`, then link and enable the timer. Never during a re-login.
+- Deploy order on a vault host: `cli-lock.sh install`, then `install.sh` (it installs the checked copies and the units; nothing runs from the checkout), then `systemctl --user enable --now vault-cli-state.timer`. Never during a re-login.
 
 ## Don't
 

@@ -80,8 +80,34 @@ for l in "$HOME/.local/share/vault-gate/bin/bw" "$CLAUDE_SCRIPTS/bw"; do
 done
 # each copy goes only while it is what the record says was installed; the record goes when none is left
 RECORD="$INSTALL_DIR/bw.sha256"; kept=0
+# the health check's units, by the same rule; a link into a checkout is an older setup's and is ours too
+UNIT_DIR="$HOME/.config/systemd/user"
+if chain_safe "$UNIT_DIR/timers.target.wants"; then
+    wants="$UNIT_DIR/timers.target.wants/vault-cli-state.timer"
+    if [ -L "$wants" ]; then
+        case "$(readlink "$wants")" in
+            "$UNIT_DIR/vault-cli-state.timer"|"$REPO_ROOT/systemd/vault-cli-state.timer"|"$HOME/Projects/vault-gate/systemd/vault-cli-state.timer")
+                rm -f "$wants"; echo "  rm $wants" ;;
+        esac
+    fi
+    for u in vault-cli-state.service vault-cli-state.timer; do
+        p="$UNIT_DIR/$u"
+        [ -e "$p" ] || [ -L "$p" ] || continue
+        recorded=""
+        [ ! -f "$RECORD" ] || [ -L "$RECORD" ] || recorded="$(awk -v n="../../../.config/systemd/user/$u" '$2 == n { print $1 }' "$RECORD")"
+        to=""; [ ! -L "$p" ] || to="$(readlink "$p")"
+        if [ "$to" = "$REPO_ROOT/systemd/$u" ] || [ "$to" = "$HOME/Projects/vault-gate/systemd/$u" ] \
+            || { [ -z "$to" ] && [ -f "$p" ] && [ -n "$recorded" ] && [ "$(sha256sum < "$p" | cut -d' ' -f1)" = "$recorded" ]; }; then
+            rm -f "$p"; echo "  rm $p"
+        else
+            kept=1; echo "  skipped $p (not what was installed)"
+        fi
+    done
+else
+    kept=1; echo "  skipped the units under $UNIT_DIR (see the error above)"
+fi
 if [ -f "$RECORD" ] && [ ! -L "$RECORD" ]; then
-    for name in bw "${HELPERS[@]}"; do
+    for name in bw "${HELPERS[@]}" check-cli-state.sh cli-lock.sh; do
         copy="$INSTALL_DIR/$name"
         [ -e "$copy" ] || [ -L "$copy" ] || continue
         recorded="$(awk -v n="$name" '$2 == n { print $1 }' "$RECORD")"

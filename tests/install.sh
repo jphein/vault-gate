@@ -24,7 +24,9 @@ HOME="$T/hosts/\$1" bash -c "\$2"
 EOF
 chmod +x "$T/bin/hostname" "$T/bin/ssh"
 cp "$R/install.sh" "$R/uninstall.sh" "$R/bw-wrapper.sh" "$R"/vault-gate.sh "$R"/vault-gate-match.py "$R"/vault-unlock.sh \
-  "$R"/vault-unlock-inline.sh "$R"/vault-login.sh "$T/repo/"
+  "$R"/vault-unlock-inline.sh "$R"/vault-login.sh "$R"/check-cli-state.sh "$R"/cli-lock.sh "$T/repo/"
+cp -r "$R/systemd" "$T/repo/"
+printf '#!/bin/sh\necho "$@" >> "%s/systemctl.calls"\n' "$T" > "$T/bin/systemctl"; chmod +x "$T/bin/systemctl"   # never the real user manager
 [ ! -f "$R/install-paths.sh" ] || cp "$R/install-paths.sh" "$T/repo/"   # only an older installer has one
 g() { git -C "$T/repo" -c user.email=t@t -c user.name=t -c core.hooksPath=/dev/null "$@"; }
 g init -q && g add -A && g commit -qm seed
@@ -96,7 +98,7 @@ REL="$(readlink "$LINK")"; REL="${REL#"$H"/}"
 check "the installed path is under no synced root of this host ($REL)" '[ "$REL" = .local/lib/vault-gate/bw ] && ! under_synced_root "$REALHOME/$REL" "$REALHOME"'
 
 inenv install.sh
-check "again: exit 0, same link, same copy, nothing left behind" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$COPY" ] && [ "$(digest "$COPY")" = "$WANT" ] && [ "$(ls -A "${COPY%/*}" | wc -l)" = 7 ]'
+check "again: exit 0, same link, same copy, nothing left behind" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$COPY" ] && [ "$(digest "$COPY")" = "$WANT" ] && [ "$(ls -A "${COPY%/*}" | wc -l)" = 9 ]'
 
 # the working file changed under the checkout (what a synced tree can do)
 echo '# edited elsewhere' >> "$T/repo/bw-wrapper.sh"
@@ -335,7 +337,7 @@ inenv_check() { env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/ru
 clean() { newhome "$1"; hooked; }
 snap() { find "$H" -printf '%P %y %s %T@ %l\n' | LC_ALL=C sort; }
 clean chk; before="$(snap)"; inenv_check
-check "--check after a clean install: exit 0, one line per copy, writes nothing" '[ $RC -eq 0 ] && [ "$(grep -cE "^ok    $H/.local/lib/vault-gate/[^ :]+ [0-9a-f]{64}\$" "$T/out")" = 6 ] && ! grep -qE "^(DRIFT|PENDING)" "$T/out" && [ "$(snap)" = "$before" ]'
+check "--check after a clean install: exit 0, one line per copy, writes nothing" '[ $RC -eq 0 ] && [ "$(grep -cE "^ok    $H/.local/lib/vault-gate/[^ :]+ [0-9a-f]{64}\$" "$T/out")" = 8 ] && ! grep -qE "^(DRIFT|PENDING)" "$T/out" && [ "$(snap)" = "$before" ]'
 echo x >> "$H/.local/lib/vault-gate/vault-unlock.sh"; inenv_check
 check "--check: a modified copy is drift, named" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-unlock.sh differs from HEAD" "$T/out"'
 clean chkmiss; rm "$COPY"; inenv_check
@@ -443,5 +445,59 @@ rcclean chkrcgone; : > "$H/.bashrc"; inenv_check
 check "--check: a removed PATH block is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc" "$T/out"'
 rcclean chkrclate; printf 'export PATH="/opt/x:$PATH"\n' >> "$H/.bashrc"; inenv_check
 check "--check: a line after the block is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc" "$T/out"'
+
+# --- the health check runs installed copies only: it reads the cached session token --------------------------------
+UD() { printf '%s' "$H/.config/systemd/user"; }
+SVC() { printf '%s' "$(UD)/vault-cli-state.service"; }
+TMR() { printf '%s' "$(UD)/vault-cli-state.timer"; }
+EXEC='ExecStart=/usr/bin/bash %h/.local/lib/vault-gate/check-cli-state.sh'
+check "no shipped unit names a synced path" '! grep -rnE "%h/(Projects|\.claude)|/Projects/" "$R/systemd"'
+newhome unit; hooked
+check "the check and its lock script are checked copies" '( [ $RC -eq 0 ] && for f in check-cli-state.sh cli-lock.sh; do [ ! -L "$(L)/$f" ] && [ "$(stat -c %a "$(L)/$f")" = 755 ] && [ "$(digest "$(L)/$f")" = "$(g cat-file blob HEAD:$f | sha256sum)" ] || exit 1; done )'
+check "the units are regular files and run the installed copy" '[ ! -L "$(SVC)" ] && [ ! -L "$(TMR)" ] && [ -f "$(TMR)" ] && [ "$(grep "^Exec" "$(SVC)")" = "$EXEC" ]'
+check "the record covers copies and units" '(cd "$(L)" && sha256sum -c --quiet bw.sha256) >/dev/null 2>&1 && grep -q "vault-cli-state.service\$" "$(L)/bw.sha256"'
+env -i HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH=/usr/bin:/bin bash "$(L)/check-cli-state.sh" </dev/null > "$T/out" 2>&1; RC=$?
+check "the installed check runs from its directory, and on a host with no CLI writes nothing" '[ $RC -eq 0 ] && [ ! -s "$T/out" ] && [ ! -e "$H/.local/state/checks" ]'
+inenv_check
+check "--check: copies and units are ok" '[ $RC -eq 0 ] && grep -q "^ok    $(SVC)" "$T/out" && grep -q "^ok    $(TMR)" "$T/out"'
+inenv uninstall.sh
+check "uninstall removes the copies and the units" '[ $RC -eq 0 ] && [ ! -e "$(SVC)" ] && [ ! -e "$(TMR)" ] && [ ! -e "$(L)" ]'
+newhome unitkeep; hooked; echo '# mine' >> "$(SVC)"; inenv uninstall.sh
+check "uninstall keeps a unit whose hash does not match" '[ $RC -eq 0 ] && grep -q "# mine" "$(SVC)" && [ ! -e "$(TMR)" ] && [ -f "$(L)/bw.sha256" ]'
+
+# what familiar has today: units and the enablement link pointing into the checkout
+oldunits() { mkdir -p "$(UD)/timers.target.wants"; ln -s "$H/Projects/vault-gate/systemd/vault-cli-state.service" "$(SVC)"
+  ln -s "$H/Projects/vault-gate/systemd/vault-cli-state.timer" "$(TMR)"; ln -s "$H/Projects/vault-gate/systemd/vault-cli-state.timer" "$(UD)/timers.target.wants/vault-cli-state.timer"; }
+newhome unitold; mkdir -p "$H/Projects/vault-gate/systemd"; echo old > "$H/Projects/vault-gate/systemd/vault-cli-state.service"; oldunits; inenv install.sh
+check "linked units from an older setup are replaced by files, their targets untouched" '[ $RC -eq 0 ] && [ ! -L "$(SVC)" ] && [ ! -L "$(TMR)" ] && [ "$(cat "$H/Projects/vault-gate/systemd/vault-cli-state.service")" = old ]'
+check "the enablement link now names the installed timer" '[ "$(readlink "$(UD)/timers.target.wants/vault-cli-state.timer")" = "$(TMR)" ]'
+newhome unituninst; oldunits; inenv uninstall.sh
+check "uninstall knows the older linked units as ours" '[ $RC -eq 0 ] && [ ! -L "$(SVC)" ] && [ ! -L "$(TMR)" ] && [ ! -L "$(UD)/timers.target.wants/vault-cli-state.timer" ]'
+
+newhome unitforeign; mkdir -p "$(UD)"; ln -s "$T/elsewhere.service" "$(SVC)"; inenv install.sh
+check "a foreign link at the unit path: refused, nothing written" '[ $RC -ne 0 ] && [ "$(readlink "$(SVC)")" = "$T/elsewhere.service" ] && [ ! -e "$T/elsewhere.service" ] && [ ! -e "$COPY" ]'
+newhome unitdirlink; mkdir -p "$H/.config/systemd" "$T/units.real"; ln -s "$T/units.real" "$(UD)"; inenv install.sh
+check "a linked unit directory: refused, nothing written through it" '[ $RC -ne 0 ] && [ -z "$(ls -A "$T/units.real")" ] && [ ! -e "$COPY" ]'
+for root in '~/.config/systemd' '~/.config/systemd/user'; do
+  newhome "unitsync$((k=${k:-0}+1))"; roots '~/Projects' "$root"; inenv install.sh
+  check "a synced unit folder $root: refused, nothing written" '[ $RC -ne 0 ] && grep -q "inside the synced folder" "$T/out" && untouched'
+done
+newhome unitdrop; mkdir -p "$(SVC).d"; printf '[Service]\nExecStart=\nExecStart=/bin/true\n' > "$(SVC).d/x.conf"; inenv install.sh
+check "a drop-in for the unit: refused" '[ $RC -ne 0 ] && grep -q "drop-in" "$T/out" && [ ! -e "$COPY" ]'
+
+clean chkunit; sed -i "s|%h/.local/lib/vault-gate/check-cli-state.sh|$T/repo/check-cli-state.sh|" "$(SVC)"; inenv_check
+check "--check: a unit running the checkout is drift, named" '[ $RC -eq 1 ] && grep -q "^DRIFT $(SVC) runs .*$T/repo/check-cli-state.sh" "$T/out"'
+clean chkunitlink; ln -sfn "$T/repo/systemd/vault-cli-state.service" "$(SVC)"; inenv_check
+check "--check: a linked unit is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $(SVC) is a link" "$T/out"'
+for f in check-cli-state.sh cli-lock.sh; do
+  clean "chk-$f"; echo x >> "$(L)/$f"; inenv_check
+  check "--check: a changed copy of $f is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*vault-gate/$f differs from HEAD" "$T/out"'
+done
+clean chktimer; echo '# x' >> "$(TMR)"; inenv_check
+check "--check: a changed timer is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $(TMR) differs" "$T/out"'
+clean chkdrop; mkdir -p "$(SVC).d"; printf '[Service]\n' > "$(SVC).d/x.conf"; inenv_check
+check "--check: a drop-in is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*drop-in" "$T/out"'
+clean chkwants; mkdir -p "$(UD)/timers.target.wants"; ln -s "$T/repo/systemd/vault-cli-state.timer" "$(UD)/timers.target.wants/vault-cli-state.timer"; inenv_check
+check "--check: an enablement link into the checkout is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT .*timers.target.wants" "$T/out"'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
