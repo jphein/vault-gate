@@ -42,6 +42,7 @@ fleet() {
       g cat-file blob "HEAD:$f" > "$T/hosts/$h/.local/lib/vault-gate/$f"
     done
     g cat-file blob HEAD:bw-wrapper.sh > "$T/hosts/$h/.local/lib/vault-gate/bw"
+    chmod 755 "$T/hosts/$h/.local/lib/vault-gate/"*   # as install.sh leaves them
   done
 }
 # inenv SCRIPT [VAR=value ...]
@@ -291,7 +292,7 @@ newhome order; echo 'keep-me' > /dev/null; : > "$H/.bashrc"; inenv install.sh
 check "a real CLI dir ahead of local bin: the block puts local bin first" '[ "$(first "$T/realcli:$H/.local/bin:/usr/bin:/bin")" = "$LINK" ]'
 printf '# mine\n%s\ncase ":$PATH:" in\n    *":$HOME/.local/bin:"*) ;;\n    *) export PATH="$HOME/.local/bin:$PATH" ;;\nesac\n# <<< vault-gate PATH <<<\nexport PATH="%s:$PATH"\n' "$BEGIN" "$T/realcli" > "$H/.bashrc"
 inenv install.sh
-check "an older block, overtaken by a later line, is moved to the end and rewritten" '[ $RC -eq 0 ] && [ "$(first "$H/.local/bin:/usr/bin:/bin")" = "$LINK" ] && [ "$(grep -c "vault-gate PATH (added" "$H/.bashrc")" = 1 ] && grep -q "^# mine\$" "$H/.bashrc"'
+check "an older block, overtaken by a later line, is rewritten first and last" '[ $RC -eq 0 ] && [ "$(first "$H/.local/bin:/usr/bin:/bin")" = "$LINK" ] && [ "$(grep -c "vault-gate PATH (added" "$H/.bashrc")" = 2 ] && [ "$(head -1 "$H/.bashrc")" = "$BEGIN" ] && grep -q "^# mine\$" "$H/.bashrc"'
 sum="$(digest "$H/.bashrc")"; inenv install.sh
 check "and a further run leaves the rc file as it is" '[ "$(digest "$H/.bashrc")" = "$sum" ]'
 printf '%s\nexport KEEP=1\n' "$BEGIN" > "$H/.bashrc"; inenv install.sh
@@ -543,4 +544,73 @@ check "the lock test accepts an entry of ours" 'locked'
 check "the lock test refuses an entry owned by someone else" '! locked "$T/entry"'
 newhome unrec; hooked; export VG_FOREIGN="$H/.local/lib/vault-gate/bw.sha256"; inenv uninstall.sh VG_FOREIGN="$VG_FOREIGN"; unset VG_FOREIGN
 check "uninstall does not act on a hash record owned by someone else" '[ -f "$H/.local/lib/vault-gate/vault-login.sh" ]'
+
+# --- #36 r1 #1: every other host's install directory is checked from / like this host's, before the repoint ----------
+ready hostgwlib; chmod g+w "$T/hosts/katana/.local/lib"; flip
+check "repoint with a group-writable ancestor on another host: refused and named" '[ $RC -ne 0 ] && grep -q "katana: .*group- or world-writable" "$T/out" && pointing_old'
+ready hostgwdir; chmod 775 "$T/hosts/serialhub/.local/lib/vault-gate"; flip
+check "repoint with a group-writable install directory on another host: refused and named" '[ $RC -ne 0 ] && grep -q "serialhub: .*group- or world-writable" "$T/out" && pointing_old'
+ready hostlinked; mv "$T/hosts/katana/.local" "$T/hosts/katana/real-local"; ln -s "$T/hosts/katana/real-local" "$T/hosts/katana/.local"; flip
+check "repoint with a linked ancestor on another host: refused and named" '[ $RC -ne 0 ] && grep -q "katana: .*is a symlink" "$T/out" && pointing_old'
+ready hostnox; chmod 644 "$T/hosts/serialhub/.local/lib/vault-gate/bw"; flip
+check "repoint with another host's copy not executable: refused and named" '[ $RC -ne 0 ] && grep -q "serialhub: bw is missing or not a safe copy" "$T/out" && pointing_old'
+ready hostfine; flip
+check "and with every host's chain clean the repoint still goes through" '[ $RC -eq 0 ] && for_all_links'
+
+# --- #36 r1 #2: vault-unlock.sh writes nothing until its runtime dir is private, and its token files are private -------
+# A stub CLI under a fake HOME (the script runs $HOME/.npm-global/bin/bw), fake token values only. The stub prints the
+# unlock line, waits for it to reach a file, and records the mode of everything in the runtime dir at that moment.
+UH="$T/unlockhome"; mkdir -p "$UH/.npm-global/bin" "$UH/.config/vault-gate"; printf 'STORAGE=file\n' > "$UH/.config/vault-gate/config"
+FAKE_TOKEN="fake-session-0000-not-a-token"
+cat > "$UH/.npm-global/bin/bw" <<EOF
+#!/bin/sh
+echo "\$*" >> "$T/unlock.calls"
+case "\$1" in
+  unlock)
+    echo 'export BW_SESSION="$FAKE_TOKEN"'
+    i=0; while [ \$i -lt 50 ] && ! grep -rqs "$FAKE_TOKEN" "\$XDG_RUNTIME_DIR"; do sleep 0.1; i=\$((i+1)); done
+    find "\$XDG_RUNTIME_DIR" -mindepth 1 -printf '%m %y %P\n' > "$T/unlock.seen" ;;
+esac
+exit 0
+EOF
+chmod 755 "$UH/.npm-global/bin/bw"
+unlock() { rm -f "$T/unlock.calls" "$T/unlock.seen"; ( umask 022; env -i HOME="$UH" XDG_RUNTIME_DIR="$1" PATH="$T/bin:/usr/bin:/bin" \
+  bash "$R/vault-unlock.sh" </dev/null > "$T/out" 2>&1 ); RC=$?; }
+URUN="$T/urun.open"; mkdir -m 755 "$URUN"; unlock "$URUN"
+check "unlock: a runtime dir others can read: refused before the CLI runs or anything is written" '[ $RC -ne 0 ] && [ ! -e "$T/unlock.calls" ] && [ -z "$(ls -A "$URUN")" ]'
+mkdir -m 700 "$T/urun.target"; ln -s "$T/urun.target" "$T/urun.link"; unlock "$T/urun.link"
+check "unlock: a runtime dir that is a link: refused, nothing written through it" '[ $RC -ne 0 ] && [ ! -e "$T/unlock.calls" ] && [ -z "$(ls -A "$T/urun.target")" ]'
+URUN="$T/urun.private"; mkdir -m 700 "$URUN"; unlock "$URUN"
+check "unlock: a private runtime dir under umask 022: the fake token is cached" '[ $RC -eq 0 ] && [ "$(cat "$URUN/bw-session-token")" = "$FAKE_TOKEN" ] && [ ! -L "$URUN/bw-session-token" ] && [ "$(stat -c %a "$URUN/bw-session-token")" = 600 ]'
+check "unlock: while the CLI ran, nothing in the runtime dir was open to group or others" '[ -s "$T/unlock.seen" ] && ! grep -vE "^[0-7]00 " "$T/unlock.seen"'
+check "unlock: the CLI output was written to a private file, and no copy of it is left" '[ -n "$(grep -rls "$FAKE_TOKEN" "$URUN")" ] && [ "$(grep -rls "$FAKE_TOKEN" "$URUN")" = "$URUN/bw-session-token" ]'
+URUN="$T/urun.planted"; mkdir -m 700 "$URUN"; echo keep > "$T/victim.token"; ln -s "$T/victim.token" "$URUN/bw-session-token"; unlock "$URUN"
+check "unlock: a link planted at the token file is replaced, its target never written" '[ $RC -eq 0 ] && [ "$(cat "$T/victim.token")" = keep ] && [ ! -L "$URUN/bw-session-token" ] && [ "$(cat "$URUN/bw-session-token")" = "$FAKE_TOKEN" ]'
+check "login: the same private-dir check and umask before any write" 'grep -q "umask 077" "$R/vault-login.sh" && grep -q "not a private (0700, mine) runtime dir" "$R/vault-login.sh"'
+
+# --- #36 r1 #3: local bin first in every shell that reads the rc files, or install and --check say unsupported -------
+newhome early; printf 'case $- in\n    *i*) ;;\n      *) return;;\nesac\nexport PATH="%s:$PATH"\n' "$T/realcli" > "$H/.bashrc"; hooked
+check "an early return in .bashrc: install exits 0" '[ $RC -eq 0 ]'
+check "a non-interactive shell that returns early has local bin first" '[ "$(first "$T/realcli:$H/.local/bin:/usr/bin:/bin")" = "$LINK" ]'
+check "an interactive shell that reads the whole file has local bin first" '[ "$(env -i HOME="$H" TERM=dumb PATH="$T/realcli:$H/.local/bin:/usr/bin:/bin" bash -i -c "command -v bw" 2>/dev/null </dev/null)" = "$LINK" ]'
+inenv_check
+check "--check: that .bashrc is ok" 'grep -q "^ok    $H/.bashrc" "$T/out"'
+printf 'export PATH="%s:$PATH"\n[ -z "$PS1" ] && return\n' "$T/realcli" >> "$H/.bashrc"; inenv_check
+check "--check: a PATH change ahead of an early return is reported unsupported, non-zero" '[ $RC -eq 1 ] && grep -q "^UNSUPPORTED $H/.bashrc" "$T/out"'
+newhome pathret; printf 'export PATH="%s:$PATH"\n[ -z "$PS1" ] && return\n' "$T/realcli" > "$H/.bashrc"; cp "$H/.bashrc" "$T/pathret.before"; inenv install.sh
+check "install: a PATH change ahead of an early return: refused as unsupported, nothing written" '[ $RC -ne 0 ] && grep -q "unsupported" "$T/out" && untouched && cmp -s "$H/.bashrc" "$T/pathret.before"'
+
+newhome nobashrc; hooked
+check "a missing .bashrc: install creates it with the block, 0644" '[ $RC -eq 0 ] && [ -f "$H/.bashrc" ] && grep -qxF "$BEGIN" "$H/.bashrc" && [ "$(stat -c %a "$H/.bashrc")" = 644 ]'
+check "and a shell that reads it has local bin first" '[ "$(first "$T/realcli:$H/.local/bin:/usr/bin:/bin")" = "$LINK" ]'
+rm "$H/.bashrc"; inenv_check
+check "--check: a missing .bashrc is drift, not skipped" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc" "$T/out"'
+
+login_first() { env -i HOME="$H" PATH="$T/realcli:$H/.local/bin:/usr/bin:/bin" bash -l -c 'command -v bw' 2>/dev/null </dev/null; }
+newhome bprofile; printf 'export PATH="%s:$PATH"\n' "$T/realcli" > "$H/.bash_profile"; hooked
+check "a login shell that reads only .bash_profile has local bin first" '[ $RC -eq 0 ] && [ "$(login_first)" = "$LINK" ]'
+printf 'export PATH="%s:$PATH"\n' "$T/realcli" >> "$H/.bash_profile"; inenv_check
+check "--check: a .bash_profile whose block was overtaken is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bash_profile" "$T/out"'
+inenv uninstall.sh
+check "uninstall takes the blocks out of .bash_profile too" '[ $RC -eq 0 ] && ! grep -qF "$BEGIN" "$H/.bash_profile" && grep -q realcli "$H/.bash_profile"'
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

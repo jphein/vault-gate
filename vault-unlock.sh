@@ -14,8 +14,21 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 
 BW="$HOME/.npm-global/bin/bw"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+# The same private runtime dir the gate insists on (vault-gate.sh, vault-login.sh), checked before anything is written
+# there: the CLI's output and the cached token both carry the session token. A link is refused, never followed.
+if [ -L "$RUNTIME_DIR" ] || [ ! -d "$RUNTIME_DIR" ] || [ "$(stat -c %u "$RUNTIME_DIR" 2>/dev/null)" != "$(id -u)" ] \
+    || [ "$(stat -c %a "$RUNTIME_DIR" 2>/dev/null)" != 700 ]; then
+    echo "$RUNTIME_DIR is not a private (0700, mine) runtime dir; refusing to unlock into it" >&2
+    exit 2
+fi
+umask 077   # every file this run creates is its owner's only, whatever umask it was started with
 STATUS_FILE="$RUNTIME_DIR/bw-unlock-status"
-OUTPUT_FILE="$RUNTIME_DIR/bw-unlock-output"
+# the CLI's output goes to a file in a fresh 0700 directory of this run's (mktemp: a new name, never an existing path),
+# removed on every exit; the fixed name older versions used is cleared
+rm -f "$RUNTIME_DIR/bw-unlock-output"
+WORK_DIR="$(mktemp -d "$RUNTIME_DIR/.vault-unlock.XXXXXX")"
+trap 'rm -rf -- "${WORK_DIR:?}"' EXIT
+OUTPUT_FILE="$WORK_DIR/output"
 
 # --- Config (must match vault-gate.sh) ---
 CONFIG_FILE="$HOME/.config/vault-gate/config"
@@ -57,6 +70,15 @@ fi
 
 SESSION_FILE="$RUNTIME_DIR/bw-session-token"
 
+# token_file TOKEN: a new 0600 file beside the token file, renamed over it: an existing file is replaced, never written
+# into, and a link there is replaced, never followed
+token_file() {
+    local tmp
+    tmp="$(mktemp "$RUNTIME_DIR/.bw-session-token.XXXXXX")" || return 1
+    if printf '%s' "$1" > "$tmp" && chmod 600 "$tmp" && mv -fT -- "$tmp" "$SESSION_FILE"; then return 0; fi
+    rm -f -- "$tmp"; return 1
+}
+
 token_write() {
     local token="$1"
     exec 8>"$RUNTIME_DIR/vault-gate.tokenlock"   # the hook's token_clear takes the same lock, for well under a second
@@ -71,17 +93,15 @@ token_write() {
         if [ "$readback" != "$token" ]; then        # equality, not mere presence: a previous token is not this one
             secret-tool clear service vault-gate account bw-session 2>/dev/null || true   # never leave a stale entry the hook would prefer over the file
             echo -e "  ${YELLOW}Keyring write failed — falling back to file storage${RESET}" >&2
-            printf '%s' "$token" > "$SESSION_FILE"
-            chmod 600 "$SESSION_FILE"
+            token_file "$token" || echo "WARNING: the token could not be written to $SESSION_FILE" >&2
         fi
     else
-        printf '%s' "$token" > "$SESSION_FILE"
-        chmod 600 "$SESSION_FILE"
+        token_file "$token" || echo "WARNING: the token could not be written to $SESSION_FILE" >&2
     fi
     flock -u 8 2>/dev/null || true
 }
 
-rm -f "$STATUS_FILE" "$OUTPUT_FILE"
+rm -f "$STATUS_FILE"
 echo "pending" > "$STATUS_FILE"
 
 # --- Colors ---

@@ -130,7 +130,7 @@ rmdir "$INSTALL_DIR" 2>/dev/null || true
 # Remove PATH snippet from rc files (marker-guarded), by writing a new file beside it and renaming it over
 PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
 PATH_MARKER_END="# <<< vault-gate PATH <<<"
-for rcfile in "$HOME/.bashrc" "$HOME/.profile"; do
+for rcfile in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bash_login"; do
     if [ -e "$rcfile" ] && ! owned "$rcfile"; then echo "  skipped $rcfile (not yours)"; continue; fi
     if [ -L "$rcfile" ]; then
         echo "  skipped $rcfile (a symlink: remove the vault-gate PATH block by hand)"
@@ -144,6 +144,8 @@ path, begin, end = sys.argv[1:4]
 with open(path) as f:
     text = f.read()
 new_text, n = re.subn(r'\n?' + re.escape(begin) + r'.*?' + re.escape(end) + r'\n?', '\n', text, flags=re.DOTALL)
+if text.startswith(begin):   # install puts one block first: no blank lines left where it was
+    new_text = new_text.lstrip("\n")
 if n:
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".vault-gate.")
     with os.fdopen(fd, "w") as f:

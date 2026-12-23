@@ -152,11 +152,17 @@ VAULT_HOSTS=(familiar katana serialhub)
 NAMES=(bw "${HELPERS[@]}")
 source_of() { if [ "$1" = bw ]; then echo bw-wrapper.sh; else echo "$1"; fi; }
 head_sha() { git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:$(source_of "$1")" | sha256sum | cut -d' ' -f1; }
-# "<sha|missing> <name>" per installed copy of the host it runs on: reads and hashes, runs none of them
-HOST_REPORT='d="$HOME/.local/lib/vault-gate"
+# "<sha|missing> <name>" per installed copy of the host it runs on: reads and hashes, runs none of them. The install
+# directory gets the same chain check from / as here (chain_safe's own text, sent along): on a failure an "unsafe <why>"
+# line and every copy reported missing. A copy counts only as a regular file, not a link, root's or the user's, with
+# its owner's read and exec bits and no group or world write.
+HOST_REPORT="$(declare -f chain_safe)"'
+d="$HOME/.local/lib/vault-gate"; u=$(id -u); safe=1
+if ! why="$(chain_safe "$d" 2>&1)"; then safe=0; echo "unsafe $(tr "\n" " " <<<"$why")"; fi
 for n in bw vault-gate.sh vault-gate-match.py vault-unlock.sh vault-unlock-inline.sh vault-login.sh; do
-    u=$(id -u); o=$(stat -c %u "$d/$n" 2>/dev/null); m=$(stat -c %a "$d/$n" 2>/dev/null)
-    if [ -f "$d/$n" ] && [ ! -L "$d/$n" ] && [ ! -L "$d" ] && { [ "$o" = 0 ] || [ "$o" = "$u" ]; } && (( (8#${m:-22} & 8#022) == 0 )); then s=$(sha256sum < "$d/$n"); echo "${s%% *} $n"; else echo "missing $n"; fi
+    o=$(stat -c %u "$d/$n" 2>/dev/null); m=$(stat -c %a "$d/$n" 2>/dev/null)
+    if [ "$safe" = 1 ] && [ -f "$d/$n" ] && [ ! -L "$d/$n" ] && { [ "$o" = 0 ] || [ "$o" = "$u" ]; } \
+        && (( (8#${m:-22} & 8#022) == 0 && (8#${m:-0} & 8#500) == 8#500 )); then s=$(sha256sum < "$d/$n"); echo "${s%% *} $n"; else echo "missing $n"; fi
 done'
 # HOSTS_LOG gets one line per host and file; returns 1 unless every one is at HEAD
 HOSTS_LOG=""
@@ -171,12 +177,15 @@ hosts_ready() {
         if [ -z "$report" ]; then
             echo "  ERROR: $h: could not be read (ssh)" >&2; rc=1; continue
         fi
+        if grep -q '^unsafe ' <<<"$report"; then
+            echo "  ERROR: $h: its install directory is not safe: $(sed -n 's/^unsafe //p' <<<"$report" | head -1)" >&2; rc=1
+        fi
         for n in "${NAMES[@]}"; do
             got="$(awk -v n="$n" '$2 == n { print $1; exit }' <<<"$report")"
             want="$(head_sha "$n")"
             HOSTS_LOG+="$h $n ${got:-missing}"$'\n'
             if [ "$got" != "$want" ]; then
-                if [ "${got:-missing}" = missing ]; then echo "  ERROR: $h: $n is missing" >&2
+                if [ "${got:-missing}" = missing ]; then echo "  ERROR: $h: $n is missing or not a safe copy" >&2
                 else echo "  ERROR: $h: $n is ${got:0:12}, HEAD has ${want:0:12} (mismatched)" >&2; fi
                 rc=1
             fi
@@ -187,19 +196,48 @@ hosts_ready() {
 
 PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"
 PATH_MARKER_END="# <<< vault-gate PATH <<<"
+# Every file a bash shell starts from: .bashrc (interactive shells), .profile (login shells, and sh), and the login
+# files bash prefers to .profile when they exist. .bashrc and .profile are created when missing; .bash_profile is never
+# created (it would stop a login bash from reading .profile).
 RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
+for rcfile in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+    if [ -e "$rcfile" ] || [ -L "$rcfile" ]; then RC_FILES+=("$rcfile"); fi
+done
 PATH_SNIPPET="$PATH_MARKER_BEGIN
 case \"\$PATH\" in
     \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;
     *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;;
 esac
 $PATH_MARKER_END"
-# rc_wanted FILE: its content with the one current block at the end (an older block, or one that a later line could
-# overtake, is taken out first)
+# rc_body FILE: its lines without any vault-gate block, and without the blank lines at either end
+rc_body() {
+    [ -e "$1" ] || return 0
+    awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '
+        $0 == b { skip = 1 } !skip { l[++n] = $0 } $0 == e { skip = 0 }
+        END { s = 1; while (s <= n && l[s] ~ /^[[:space:]]*$/) s++; t = n; while (t >= s && l[t] ~ /^[[:space:]]*$/) t--
+              for (i = s; i <= t; i++) print l[i] }' "$1"
+}
+# rc_wanted FILE: the block FIRST (it runs before any early return) and LAST (no later line can overtake it), the
+# file's own lines between them; one block for a file with nothing else in it
 rc_wanted() {
     local body
-    body="$(awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1")"
-    printf '%s\n\n%s\n' "$body" "$PATH_SNIPPET"
+    body="$(rc_body "$1")"
+    if [ -z "$body" ]; then printf '%s\n' "$PATH_SNIPPET"; else printf '%s\n\n%s\n\n%s\n' "$PATH_SNIPPET" "$body" "$PATH_SNIPPET"; fi
+}
+rc_current() { [ -f "$1" ] && cmp -s <(rc_wanted "$1") "$1"; }
+# rc_unsupported FILE: prints why and returns 0 when the blocks cannot keep ~/.local/bin first: a line of the file's
+# own that changes PATH, ahead of a 'return' (a shell that returns there skips the last block). An 'exit' ends the
+# shell, so it is no hole. Deliberately broad: a 'return' inside a function after a PATH line also counts.
+rc_unsupported() {
+    [ -f "$1" ] || return 1
+    awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" -v f="$1" '
+        $0 == b { skip = 1 } skip { if ($0 == e) skip = 0; next }
+        /^[[:space:]]*#/ { next }
+        !p && /(^|[^A-Za-z0-9_])PATH[+]?=/ { p = FNR }
+        p && /(^|[;&|({)[:space:]])return([;)&|[:space:]]|$)/ {
+            printf "%s: line %d returns after line %d changes PATH, so a shell that returns there may not have ~/.local/bin first (unsupported: move the PATH change below the return)\n", f, FNR, p
+            found = 1; exit }
+        END { exit !found }' "$1"
 }
 # --- --check: one line per thing, nothing written, nothing that is hashed is run -------------------------------------
 if [ "$MODE" = check ]; then
@@ -246,12 +284,15 @@ if [ "$MODE" = check ]; then
         [ "$(readlink "$WANTS" 2>/dev/null || true)" = "$UNIT_DIR/vault-cli-state.timer" ] \
             || wrong "$WANTS does not link to the installed timer ($(readlink "$WANTS" 2>/dev/null || echo 'not a link'))"
     fi
-    # the PATH block: what install would write, so an old, missing or overtaken one is drift
+    # the PATH block: what install would write, so an old, missing or overtaken one, or a missing file, is drift; a
+    # file the blocks cannot keep in order is unsupported (non-zero too)
     for rcfile in "${RC_FILES[@]}"; do
-        [ -f "$rcfile" ] || continue
-        if ! safe_file "$rcfile"; then wrong "$rcfile is not a file of root's or yours that only its owner can write"
-        elif cmp -s <(rc_wanted "$rcfile") "$rcfile"; then good "$rcfile: the current PATH block, last"
-        else wrong "$rcfile: the vault-gate PATH block is missing, old or not last (run install.sh)"; fi
+        if [ ! -e "$rcfile" ] && [ ! -L "$rcfile" ]; then wrong "$rcfile is missing, so a shell that reads it gets no PATH block (run install.sh)"
+        elif [ -L "$rcfile" ] && [ ! -e "$rcfile" ]; then wrong "$rcfile is a dangling link"
+        elif ! safe_file "$rcfile"; then wrong "$rcfile is not a file of root's or yours that only its owner can write"
+        elif why="$(rc_unsupported "$rcfile")"; then echo "UNSUPPORTED $why"; drift=1
+        elif rc_current "$rcfile"; then good "$rcfile: the current PATH block, first and last"
+        else wrong "$rcfile: the vault-gate PATH block is missing, old, or not both first and last (run install.sh)"; fi
     done
     # the wrapper's names on PATH
     for l in "$LOCAL_BIN/bw" "$ALT_DIR/bw"; do
@@ -346,16 +387,18 @@ trusted_or_refuse() {
 }
 trusted_or_refuse "$CONFIG_FILE"
 [ -n "${VAULT_GATE_NO_HOOK:-}" ] || trusted_or_refuse "$SETTINGS"
-for rcfile in "$HOME/.bashrc" "$HOME/.profile"; do trusted_or_refuse "$rcfile"; done
+for rcfile in "${RC_FILES[@]}"; do trusted_or_refuse "$rcfile"; done
 for l in "$LOCAL_BIN/bw" "$ALT_DIR/bw"; do
     [ ! -L "$l" ] || owned "$l" || { echo "  ERROR: $l is owned by neither root nor this user: nothing installed" >&2; exit 1; }
 done
 [ -n "${VAULT_GATE_NO_HOOK:-}" ] || no_link "$SETTINGS"
 for rcfile in "${RC_FILES[@]}"; do
-    [ -f "$rcfile" ] || continue
-    ! grep -qxF "$PATH_MARKER_BEGIN" "$rcfile" || grep -qxF "$PATH_MARKER_END" "$rcfile" \
-        || { echo "  ERROR: $rcfile has a vault-gate PATH block with no end line: fix it by hand. nothing installed" >&2; exit 1; }
-    cmp -s <(rc_wanted "$rcfile") "$rcfile" || no_link "$rcfile"   # one that needs no change is only read
+    if [ -f "$rcfile" ]; then
+        ! grep -qxF "$PATH_MARKER_BEGIN" "$rcfile" || grep -qxF "$PATH_MARKER_END" "$rcfile" \
+            || { echo "  ERROR: $rcfile has a vault-gate PATH block with no end line: fix it by hand. nothing installed" >&2; exit 1; }
+        if why="$(rc_unsupported "$rcfile")"; then echo "  ERROR: $why. nothing installed" >&2; exit 1; fi
+    fi
+    rc_current "$rcfile" || no_link "$rcfile"   # one that needs no change is only read; a missing one is created
 done
 ALT=""
 if [ -e "$ALT_DIR/bw" ] || [ -L "$ALT_DIR/bw" ]; then
@@ -495,18 +538,17 @@ else
     echo "  ln -s $INSTALLED $WRAPPER_TARGET"
 fi
 
-# 4. ~/.local/bin first in PATH (idempotent, marker-guarded)
+# 4. ~/.local/bin first in PATH, in every file a bash shell starts from (idempotent, marker-guarded)
 for rcfile in "${RC_FILES[@]}"; do
-    [ -f "$rcfile" ] || continue
-    if cmp -s <(rc_wanted "$rcfile") "$rcfile"; then
+    if rc_current "$rcfile"; then
         echo "  PATH snippet already in $rcfile"
     else
         # a new file beside it, renamed over: the old one is never opened for writing
         new="$(mktemp "${rcfile%/*}/.vault-gate.XXXXXX")"
-        cp -p -- "$rcfile" "$new"
+        if [ -f "$rcfile" ]; then cp -p -- "$rcfile" "$new"; else chmod 644 "$new"; fi
         rc_wanted "$rcfile" > "$new"
         mv -fT -- "$new" "$rcfile"
-        echo "  wrote the PATH snippet in $rcfile"
+        echo "  wrote the PATH snippet first and last in $rcfile"
     fi
 done
 

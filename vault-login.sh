@@ -64,6 +64,13 @@ echo "Vault LOGIN on $(hostname) -> $SERVER: the CLI was logged out server-side.
 # vault-unlock.sh's token_write: under the gate's token lock; the keyring entry is read back and must EQUAL the new
 # token (a stale entry from before the logout would be preferred by the gate and the wrapper), else it is cleared and
 # the file holds the token
+# token_file TOKEN: vault-unlock.sh's: a new 0600 file renamed over the token file, never written through a link
+token_file() {
+    local tmp
+    tmp="$(mktemp "$RUNTIME_DIR/.bw-session-token.XXXXXX")" || return 1
+    if printf '%s' "$1" > "$tmp" && chmod 600 "$tmp" && mv -fT -- "$tmp" "$SESSION_FILE"; then return 0; fi
+    rm -f -- "$tmp"; return 1
+}
 token_write() {
     local token="$1" readback
     exec 8>"$RUNTIME_DIR/vault-gate.tokenlock"
@@ -73,11 +80,11 @@ token_write() {
         readback=$(secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)
         if [ "$readback" != "$token" ]; then
             secret-tool clear service vault-gate account bw-session 2>/dev/null || true
-            printf '%s' "$token" > "$SESSION_FILE"; chmod 600 "$SESSION_FILE"
+            token_file "$token" || echo "WARNING: the token could not be written to $SESSION_FILE" >&2
             STORAGE="file"
         fi
     else
-        printf '%s' "$token" > "$SESSION_FILE"; chmod 600 "$SESSION_FILE"
+        token_file "$token" || echo "WARNING: the token could not be written to $SESSION_FILE" >&2
     fi
     flock -u 8 2>/dev/null || true
 }
