@@ -14,7 +14,7 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 
 BW="$HOME/.npm-global/bin/bw"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-# >>> runtime_safe (the same text in vault-unlock.sh and vault-login.sh; tests/install.sh compares them)
+# >>> runtime_safe (the same text in vault-unlock.sh, vault-login.sh and vault-gate.sh; tests/install.sh compares them)
 # runtime_safe DIR: DIR is absolute, every component from / down to it is a real directory (no link, no . or ..), owned
 # by root or this user and writable by neither group nor world, and DIR itself is this user's with mode 0700. Checked
 # before anything is written there: whoever can write an ancestor could swap the directory between check and write.

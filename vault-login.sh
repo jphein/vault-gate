@@ -44,7 +44,7 @@ command -v secret-tool >/dev/null 2>&1 || STORAGE="file"
 EMAIL="${VAULT_EMAIL:-}"; SERVER="${VAULT_SERVER:-}"
 [ "$LANE_HOST" = 1 ] && { echo "no vault on this host ($(hostname)): lane hosts never log in"; sleep 4; exit 2; }
 [ -n "$EMAIL" ] && [ -n "$SERVER" ] || { echo "set VAULT_EMAIL and VAULT_SERVER in $CFG"; sleep 6; exit 2; }
-# >>> runtime_safe (the same text in vault-unlock.sh and vault-login.sh; tests/install.sh compares them)
+# >>> runtime_safe (the same text in vault-unlock.sh, vault-login.sh and vault-gate.sh; tests/install.sh compares them)
 # runtime_safe DIR: DIR is absolute, every component from / down to it is a real directory (no link, no . or ..), owned
 # by root or this user and writable by neither group nor world, and DIR itself is this user's with mode 0700. Checked
 # before anything is written there: whoever can write an ancestor could swap the directory between check and write.

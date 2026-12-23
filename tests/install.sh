@@ -644,8 +644,10 @@ check "unlock: a runtime dir reached through a linked ancestor: refused, nothing
 printf 'VAULT_EMAIL=user@example.org\nVAULT_SERVER=https://vault.example.org\nSTORAGE=file\n' > "$UH/.config/vault-gate/config"
 rm -f "$T/unlock.calls"; ( umask 022; env -i HOME="$UH" XDG_RUNTIME_DIR="$T/gwparent/run" PATH="$T/bin:/usr/bin:/bin" bash "$R/vault-login.sh" </dev/null > "$T/out" 2>&1 ); RC=$?
 check "login: a private runtime dir under a group-writable parent: refused before the CLI runs, nothing written" '[ $RC -ne 0 ] && [ ! -e "$T/unlock.calls" ] && [ -z "$(ls -A "$T/gwparent/run")" ]'
+mkdir -m 700 "$STICKY/run"; unlock "$STICKY/run"
+check "unlock: a private runtime dir under the sticky /tmp: refused before the CLI runs" '[ $RC -ne 0 ] && [ ! -e "$T/unlock.calls" ] && [ -z "$(ls -A "$STICKY/run")" ]'
 rblock() { sed -n '/^# >>> runtime_safe/,/^# <<< runtime_safe/p' "$R/$1"; }
-check "vault-unlock.sh and vault-login.sh carry the same runtime check" '[ -n "$(rblock vault-unlock.sh)" ] && [ "$(rblock vault-unlock.sh)" = "$(rblock vault-login.sh)" ]'
+check "vault-unlock.sh, vault-login.sh and vault-gate.sh carry the same runtime check" '[ -n "$(rblock vault-unlock.sh)" ] && [ "$(rblock vault-unlock.sh)" = "$(rblock vault-login.sh)" ] && [ "$(rblock vault-unlock.sh)" = "$(rblock vault-gate.sh)" ]'
 
 # --- #36 r2 #4: a hook may name only a verified hook helper in the install directory ----------------------------------
 clean chkevil; cp "$(L)/vault-gate.sh" "$(L)/evil.sh"; addhook "bash $(L)/evil.sh # vault-gate"; inenv_check
