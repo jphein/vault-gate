@@ -349,8 +349,12 @@ rc_scan() {
 rc_scan_verdict() {
     local found sub uns
     found="$(for e in "${RC_FILES[@]}"; do rc_scan "$e"; done)"
-    sub="$(awk -F'\t' '$1 == "subverts" { printf "%s%s (%s)", (n++ ? ", " : ""), $2, $3 }' <<<"$found")"
-    uns="$(awk -F'\t' '$1 == "unscanned" { printf "%s%s (%s)", (n++ ? ", " : ""), $2, $3 }' <<<"$found")"
+    # the first eight of a kind, then a count per file (a completion file can hold thousands)
+    list() { awk -F'\t' -v k="$1" '$1 == k { n++; f = $2; sub(/:[0-9]+$/, "", f); if (!(f in per)) order[++m] = f; per[f]++
+            if (n <= 8) printf "%s%s (%s)", (n > 1 ? ", " : ""), $2, $3 }
+        END { if (n > 8) { printf ", and %d more:", n - 8; for (i = 1; i <= m; i++) printf " %s %d in all%s", order[i], per[order[i]], (i < m ? "," : "") } }' <<<"$found"; }
+    sub="$(list subverts)"
+    uns="$(list unscanned)"
     if [ -n "$sub" ]; then echo "code that changes bash itself, which the PATH block cannot be proven to survive: $sub (unsupported: remove it)"; return 1; fi
     if [ -n "$uns" ] && [ -z "${VAULT_GATE_RC_UNSCANNED_OK:-}" ]; then
         echo "code this check cannot read into: $uns. It could change bash itself (a trap, a function named like a builtin), which the PATH block cannot survive (unsupported: remove it, or set VAULT_GATE_RC_UNSCANNED_OK=<why that code is trusted>)"

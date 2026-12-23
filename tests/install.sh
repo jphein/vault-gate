@@ -890,4 +890,6 @@ clean r5envchk; BASH_ENV=/dev/null inenv_check
 check "--check: a BASH_ENV in its own environment is drift (the hook's shell may read it first)" '[ $RC -eq 1 ] && grep -q "^DRIFT BASH_ENV is set here" "$T/out"'
 rcclean chkrc2; printf '\n%s\nexport X=1\n%s\n' "$BEGIN" "# <<< vault-gate PATH <<<" >> "$H/.bashrc"; inenv_check
 check "--check: a second block further down is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT $H/.bashrc: the vault-gate PATH block is missing, old, or not first" "$T/out"'
+newhome r5many; for i in $(seq 1 12); do echo 'eval "$X"'; done > "$H/.bashrc"; inenv install.sh
+check "install: twelve unread lines are named eight at a time, then counted per file" '[ $RC -ne 0 ] && grep -q "\.bashrc:8 (eval), and 4 more: $H/.bashrc 12 in all\. " "$T/out" && ! grep -q "\.bashrc:9 (eval)" "$T/out" && untouched'
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
