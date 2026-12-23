@@ -51,14 +51,48 @@ echo ">>> Installing vault-gate from ${REPO_ROOT}..."
 INSTALL_DIR="$HOME/.local/lib/vault-gate"
 INSTALLED="$INSTALL_DIR/bw"
 WRAPPER_SRC="$REPO_ROOT/bw-wrapper.sh"
+LOCAL_BIN="$HOME/.local/bin"
 sha() { sha256sum < "$1" | cut -d' ' -f1; }
+# shellcheck source=install-paths.sh
+. "$REPO_ROOT/install-paths.sh"
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify -q HEAD)" \
     || { echo "  ERROR: $REPO_ROOT is not a git checkout, so the wrapper cannot be verified: nothing installed" >&2; exit 1; }
 WANT="$(git -C "$REPO_ROOT" --no-replace-objects cat-file blob "$COMMIT:bw-wrapper.sh" | sha256sum | cut -d' ' -f1)"
 [ "$(sha "$WRAPPER_SRC")" = "$WANT" ] \
     || { echo "  ERROR: bw-wrapper.sh differs from commit $COMMIT: nothing installed" >&2; exit 1; }
-[ "$(realpath -m "$INSTALL_DIR")" = "$(realpath -m "$HOME")/.local/lib/vault-gate" ] \
-    || { echo "  ERROR: $INSTALL_DIR leads somewhere else through a link: nothing installed" >&2; exit 1; }
+for dir in "$INSTALL_DIR" "$LOCAL_BIN"; do
+    chain_safe "$dir" || { echo "  nothing installed" >&2; exit 1; }
+done
+# Neither the copy nor the link may sit in a folder Syncthing shares, as this host's own config lists them. No config
+# means the folders are unknown: refused, unless VAULT_GATE_SYNC_ROOTS_OK=<reason> says why that is right here.
+python3 -I - "$HOME" "$INSTALL_DIR" "$LOCAL_BIN" <<'PYEOF'
+import os, sys, xml.etree.ElementTree as E
+
+home, dirs = sys.argv[1], sys.argv[2:]
+configs = [c for c in (home + "/.local/state/syncthing/config.xml", home + "/.config/syncthing/config.xml")
+           if os.path.lexists(c)]
+if not configs:
+    why = os.environ.get("VAULT_GATE_SYNC_ROOTS_OK", "").strip()
+    if why:
+        print(f"  no Syncthing config: synced folders not checked ({why})")
+        sys.exit(0)
+    sys.exit("  ERROR: no Syncthing config found, so the synced folders are unknown: nothing installed "
+             "(VAULT_GATE_SYNC_ROOTS_OK=<reason> installs anyway)")
+for config in configs:
+    try:
+        folders = E.parse(config).getroot().findall("folder")   # not <defaults><folder>
+    except (OSError, E.ParseError):
+        sys.exit(f"  ERROR: cannot read {config}: nothing installed")
+    for folder in folders:
+        path = folder.get("path", "")
+        if not path:
+            continue
+        path = home + path[1:] if path == "~" or path.startswith("~/") else os.path.join(home, path)
+        root = os.path.realpath(path)
+        for d in dirs:
+            if os.path.commonpath([root, os.path.realpath(d)]) == root:
+                sys.exit(f"  ERROR: {d} is inside the synced folder {root} ({config}): nothing installed")
+PYEOF
 
 # 1. Create default config if not present
 mkdir -p "$CONFIG_DIR"
@@ -87,26 +121,33 @@ done
 
 # 3. Install the bw wrapper (so the cached BW_SESSION reaches the real bw): the verified copy, and ~/.local/bin/bw
 # pointing at it
-mkdir -p "$INSTALL_DIR"
-chmod 755 "$INSTALL_DIR"
+chain_safe "$INSTALL_DIR" create
+chain_safe "$LOCAL_BIN" create
 tmp="$(mktemp "$INSTALL_DIR/.bw.XXXXXX")"
-trap 'rm -f "${tmp:?}"' EXIT
+rec="$(mktemp "$INSTALL_DIR/.sha.XXXXXX")"
+trap 'rm -f "${tmp:?}" "${rec:?}"' EXIT
 cp "$WRAPPER_SRC" "$tmp"
 chmod 755 "$tmp"
 [ "$(sha "$tmp")" = "$WANT" ] \
     || { echo "  ERROR: the copy does not match commit $COMMIT: nothing installed" >&2; exit 1; }
 mv -fT "$tmp" "$INSTALLED"   # -T: a link or directory in the way is never moved into
-printf '# bw-wrapper.sh at %s\n%s  bw\n' "$COMMIT" "$WANT" > "$INSTALL_DIR/bw.sha256"
+# written aside and renamed over: a link planted at the record's name is replaced, never written through
+printf '# bw-wrapper.sh at %s\n%s  bw\n' "$COMMIT" "$WANT" > "$rec"
+chmod 644 "$rec"
+mv -fT "$rec" "$INSTALL_DIR/bw.sha256"
 echo "  installed $INSTALLED (sha256 $WANT, commit $COMMIT)"
 
-LOCAL_BIN="$HOME/.local/bin"
-mkdir -p "$LOCAL_BIN"
 WRAPPER_TARGET="$LOCAL_BIN/bw"
+LINKED=""
+[ ! -L "$WRAPPER_TARGET" ] || LINKED="$(readlink "$WRAPPER_TARGET")"
 if [ -e "$WRAPPER_TARGET" ] && [ ! -L "$WRAPPER_TARGET" ]; then
     echo "  WARNING: $WRAPPER_TARGET exists and is not a symlink — leaving it alone."
     echo "           Move or remove it, then re-run install.sh."
-elif [ -L "$WRAPPER_TARGET" ] && [ "$(readlink "$WRAPPER_TARGET")" = "$INSTALLED" ]; then
+elif [ "$LINKED" = "$INSTALLED" ]; then
     echo "  wrapper already linked: $WRAPPER_TARGET -> $INSTALLED"
+elif [ -n "$LINKED" ] && [ "${LINKED##*/}" != bw-wrapper.sh ]; then
+    echo "  WARNING: $WRAPPER_TARGET is a link to $LINKED, not a vault-gate wrapper — leaving it alone."
+    echo "           Remove it, then re-run install.sh."
 else
     rm -f "$WRAPPER_TARGET"
     ln -s "$INSTALLED" "$WRAPPER_TARGET"

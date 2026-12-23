@@ -6,21 +6,32 @@ CLAUDE_SCRIPTS="$HOME/.claude/scripts"
 SETTINGS="$HOME/.claude/settings.local.json"
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 
-echo ">>> Uninstalling vault-gate..."
+INSTALL_DIR="$HOME/.local/lib/vault-gate"
+LOCAL_BIN="$HOME/.local/bin"
+# shellcheck source=install-paths.sh
+. "$REPO_ROOT/install-paths.sh"
 
-for script in vault-gate.sh vault-unlock.sh; do
+echo ">>> Uninstalling vault-gate..."
+# nothing is removed through a link or from a directory someone else can write
+for dir in "$INSTALL_DIR" "$LOCAL_BIN"; do
+    chain_safe "$dir" || { echo "  nothing removed" >&2; exit 1; }
+done
+
+# every script link install.sh makes, and only while it still points into this checkout
+for script in vault-gate.sh vault-unlock.sh vault-unlock-inline.sh vault-login.sh vault-gate-match.py; do
     target="$CLAUDE_SCRIPTS/$script"
-    if [ -L "$target" ]; then
+    if [ -L "$target" ] && [ "$(readlink "$target")" = "$REPO_ROOT/$script" ]; then
         rm -f "$target"
         echo "  rm $target"
+    elif [ -e "$target" ] || [ -L "$target" ]; then
+        echo "  skipped $target (not our link)"
     fi
 done
 
 # Remove the bw wrapper symlink only if it points at our installed copy (or, from an older install, at the checkout),
 # then the copy and its recorded sha256
-WRAPPER_TARGET="$HOME/.local/bin/bw"
+WRAPPER_TARGET="$LOCAL_BIN/bw"
 WRAPPER_SRC="$REPO_ROOT/bw-wrapper.sh"
-INSTALL_DIR="$HOME/.local/lib/vault-gate"
 LINKED=""
 [ ! -L "$WRAPPER_TARGET" ] || LINKED="$(readlink "$WRAPPER_TARGET")"
 if [ "$LINKED" = "$INSTALL_DIR/bw" ] || [ "$LINKED" = "$WRAPPER_SRC" ]; then
@@ -29,11 +40,19 @@ if [ "$LINKED" = "$INSTALL_DIR/bw" ] || [ "$LINKED" = "$WRAPPER_SRC" ]; then
 elif [ -e "$WRAPPER_TARGET" ]; then
     echo "  skipped $WRAPPER_TARGET (not our symlink)"
 fi
-if [ -e "$INSTALL_DIR/bw" ] || [ -e "$INSTALL_DIR/bw.sha256" ]; then
-    rm -f "$INSTALL_DIR/bw" "$INSTALL_DIR/bw.sha256"
-    rmdir "$INSTALL_DIR" 2>/dev/null || true
-    echo "  rm $INSTALL_DIR/bw"
+# the copy goes only while it is what the record says was installed
+COPY="$INSTALL_DIR/bw"; RECORD="$INSTALL_DIR/bw.sha256"; recorded=""
+[ ! -f "$RECORD" ] || [ -L "$RECORD" ] || recorded="$(awk '$2 == "bw" { print $1 }' "$RECORD")"
+if [ -n "$recorded" ] && [ ! -e "$COPY" ] && [ ! -L "$COPY" ]; then
+    rm -f "$RECORD"
+    echo "  rm $RECORD"
+elif [ -n "$recorded" ] && [ -f "$COPY" ] && [ ! -L "$COPY" ] && [ "$(sha256sum < "$COPY" | cut -d' ' -f1)" = "$recorded" ]; then
+    rm -f "$COPY" "$RECORD"
+    echo "  rm $COPY $RECORD"
+elif [ -e "$COPY" ] || [ -L "$COPY" ] || [ -e "$RECORD" ] || [ -L "$RECORD" ]; then
+    echo "  skipped $COPY (it is not what the record says was installed)"
 fi
+rmdir "$INSTALL_DIR" 2>/dev/null || true
 
 # Remove PATH snippet from rc files (marker-guarded)
 PATH_MARKER_BEGIN="# >>> vault-gate PATH (added by ~/Projects/vault-gate/install.sh) >>>"

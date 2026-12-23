@@ -7,18 +7,27 @@ R="$(cd "$(dirname "$0")/.." && pwd)"; fails=0
 bad() { echo "FAIL: $*"; fails=$((fails+1)); }; ok() { echo "ok:   $*"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 REALHOME="$HOME"
+umask 022
 T="$(mktemp -d)"; trap 'rm -rf "${T:?}"' EXIT
 mkdir -p "$T/bin" "$T/run" "$T/repo"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/secret-tool"; chmod +x "$T/bin/secret-tool"   # uninstall never reaches the keyring
 
 cp "$R/install.sh" "$R/uninstall.sh" "$R/bw-wrapper.sh" "$T/repo/"
+[ ! -f "$R/install-paths.sh" ] || cp "$R/install-paths.sh" "$T/repo/"
 g() { git -C "$T/repo" -c user.email=t@t -c user.name=t -c core.hooksPath=/dev/null "$@"; }
 g init -q && g add -A && g commit -qm seed
 WANT="$(g cat-file blob HEAD:bw-wrapper.sh | sha256sum)"
 
-inenv() { env HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 \
-  bash "$T/repo/$1" > "$T/out" 2>&1; RC=$?; }
-newhome() { H="$T/home.$1"; mkdir -p "$H/.local/bin"; COPY="$H/.local/lib/vault-gate/bw"; LINK="$H/.local/bin/bw"; }
+# inenv SCRIPT [VAR=value ...]
+inenv() { local s="$1"; shift; env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" \
+  VAULT_GATE_NO_HOOK=1 VAULT_GATE_FROM_CLAUDE=1 "$@" bash "$T/repo/$s" > "$T/out" 2>&1; RC=$?; }
+# roots FOLDER...: the fake host's Syncthing config (its <defaults> folder is "~", which shares nothing)
+roots() { mkdir -p "$H/.local/state/syncthing"
+  { echo '<configuration><defaults><folder path="~"/></defaults>'; local r; for r in "$@"; do echo "<folder path=\"$r\"/>"; done; echo '</configuration>'; } \
+    > "$H/.local/state/syncthing/config.xml"; }
+newhome() { H="$T/home.$1"; mkdir -p "$H/.local/bin"; COPY="$H/.local/lib/vault-gate/bw"; LINK="$H/.local/bin/bw"; roots '~/Projects' '~/.claude'; }
+# nothing of the install exists under $H
+untouched() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config" ] && [ ! -e "$H/.claude" ]; }
 digest() { sha256sum < "$1"; }
 
 # the synced roots of a host whose home is $1: the two the fleet always syncs, and every folder in its Syncthing config
@@ -69,7 +78,7 @@ echo '# edited elsewhere' >> "$T/repo/bw-wrapper.sh"
 inenv install.sh
 check "uncommitted wrapper: refused, the installed copy unchanged" '[ $RC -ne 0 ] && [ "$(digest "$COPY")" = "$WANT" ]'
 newhome dirty; inenv install.sh
-check "uncommitted wrapper, first install: nothing at all written" '[ $RC -ne 0 ] && [ -z "$(find "$H" ! -type d)" ] && [ ! -e "$H/.config" ] && [ ! -e "$H/.claude" ]'
+check "uncommitted wrapper, first install: nothing at all written" '[ $RC -ne 0 ] && untouched'
 g checkout -q -- bw-wrapper.sh
 
 newhome foreign; printf 'mine\n' > "$LINK"; inenv install.sh
@@ -93,5 +102,50 @@ check "a link at the installed path is replaced, its target untouched" '[ $RC -e
 
 newhome linktodir; mkdir -p "$H/.local/lib/vault-gate" "$H/Projects/y"; ln -s "$H/Projects/y" "$COPY"; inenv install.sh
 check "a link to a directory at the installed path: replaced, nothing moved into the directory" '[ $RC -eq 0 ] && [ ! -L "$COPY" ] && [ -f "$COPY" ] && [ -z "$(ls -A "$H/Projects/y")" ]'
+
+# the synced folders, as this host's config lists them
+for root in '~/.local' '~/.local/lib' '~/.local/bin' '~'; do
+  newhome "synced$((n=${n:-0}+1))"; roots '~/Projects' "$root"; inenv install.sh
+  check "a synced folder $root: refused, nothing written" '[ $RC -ne 0 ] && grep -q "inside the synced folder" "$T/out" && untouched'
+done
+newhome noconfig; rm -r "$H/.local/state"; inenv install.sh
+check "no Syncthing config: refused, nothing written" '[ $RC -ne 0 ] && grep -q "synced folders are unknown" "$T/out" && untouched'
+inenv install.sh VAULT_GATE_SYNC_ROOTS_OK="this host runs no Syncthing"
+check "no config, with a stated reason: installs and prints the reason" '[ $RC -eq 0 ] && [ -f "$COPY" ] && grep -q "this host runs no Syncthing" "$T/out"'
+newhome badconfig; echo '<configuration><folder' > "$H/.local/state/syncthing/config.xml"; inenv install.sh VAULT_GATE_SYNC_ROOTS_OK=x
+check "an unreadable config: refused even with a reason" '[ $RC -ne 0 ] && untouched'
+
+# the destination chain
+newhome gwlib; mkdir -p "$H/.local/lib"; chmod g+w "$H/.local/lib"; inenv install.sh
+check "a group-writable ancestor: refused, nothing written" '[ $RC -ne 0 ] && grep -q "group- or world-writable" "$T/out" && untouched'
+newhome gwbin; chmod g+w "$H/.local/bin"; inenv install.sh
+check "a group-writable ~/.local/bin: refused" '[ $RC -ne 0 ] && untouched'
+newhome wwhome; chmod o+w "$H"; inenv install.sh
+check "a world-writable HOME: refused" '[ $RC -ne 0 ] && untouched'
+newhome linklocal; mv "$H/.local" "$H/real-local"; ln -s "$H/real-local" "$H/.local"; inenv install.sh
+check "a symlinked ancestor: refused, nothing written through it" '[ $RC -ne 0 ] && grep -q "is a symlink" "$T/out" && [ ! -e "$H/real-local/lib" ]'
+newhome otherowner; mkdir -p "$H/.local/lib" "$T/otherbin"
+printf '#!/bin/sh\nfor a; do p=$a; done\ncase "$p" in */.local/lib) echo "0 755";; *) exec /usr/bin/stat "$@";; esac\n' > "$T/otherbin/stat"; chmod +x "$T/otherbin/stat"
+inenv install.sh PATH="$T/otherbin:$T/bin:/usr/bin:/bin"
+check "an ancestor owned by someone else: refused" '[ $RC -ne 0 ] && grep -q "not owned by this user" "$T/out" && untouched'
+newhome umask; rmdir "$H/.local/bin"; ( umask 002; inenv install.sh; exit $RC ); RC=$?
+check "under umask 002 the directories it makes are 0755" '[ $RC -eq 0 ] && [ "$(stat -c %a "$H/.local/bin" "$H/.local/lib" "${COPY%/*}" | sort -u)" = 755 ]'
+
+# the record is never written through a link
+newhome record; mkdir -p "${COPY%/*}"; echo precious > "$T/victim.rc"; ln -s "$T/victim.rc" "$COPY.sha256"; inenv install.sh
+check "a link at bw.sha256: replaced by a file, its target intact" '[ $RC -eq 0 ] && [ "$(cat "$T/victim.rc")" = precious ] && [ -f "$COPY.sha256" ] && [ ! -L "$COPY.sha256" ]'
+
+newhome foreignlink; ln -s /usr/bin/true "$LINK"; inenv install.sh
+check "a link to something else at ~/.local/bin/bw: install leaves it" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = /usr/bin/true ]'
+inenv uninstall.sh
+check "and uninstall leaves it" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = /usr/bin/true ]'
+
+# uninstall removes only what is provably its own
+newhome unlinkdir; mkdir -p "$H/.local/lib" "$H/other"; echo a > "$H/other/bw"; echo b > "$H/other/bw.sha256"; ln -s "$H/other" "${COPY%/*}"; inenv uninstall.sh
+check "uninstall through a linked directory: refused, the files there intact" '[ $RC -ne 0 ] && [ "$(cat "$H/other/bw")" = a ] && [ "$(cat "$H/other/bw.sha256")" = b ]'
+newhome changed; inenv install.sh; echo '# someone changed it' >> "$COPY"; inenv uninstall.sh
+check "uninstall keeps a copy that no longer matches its record" '[ $RC -eq 0 ] && [ -f "$COPY" ] && [ -f "$COPY.sha256" ] && grep -q "skipped" "$T/out"'
+newhome links; inenv install.sh; ln -sfn /usr/bin/true "$H/.claude/scripts/vault-login.sh"; inenv uninstall.sh
+check "uninstall removes its four script links and keeps the one repointed elsewhere" '[ $RC -eq 0 ] && [ "$(ls -A "$H/.claude/scripts")" = vault-login.sh ]'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
