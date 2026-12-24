@@ -1155,7 +1155,12 @@ text = sys.argv[1]
 # so is the mark character itself. So is any $' (xreview r3 on #39): bash reads $'\'' as ONE quoted apostrophe (ANSI-C
 # quoting, which sh's quoting and this scan do not have), so in `printf $'\''; evil # '` the scan saw a quoted printf
 # argument where bash runs evil. Refused wherever it appears, quoted or not, like <<.
-b = (["<<"] if "<<" in text else []) + (["$'"] if "$'" in text else []) + (["\\x01"] if Q in text else []) + bare(text)
+# So is a line splice, a backslash then a newline (xreview r1 on #41): bash removes the pair before it reads quotes, so
+# `$\<newline>'\''` is $'\'' again and evil runs, while the scan kept the backslash and saw no $'. And so is any other
+# newline (found with it): the hook is one line, and a newline ends a command, which the scan, splitting only on ; | &
+# ( ) < >, read as a blank, so `true<newline>evil` passed with evil taken for an argument.
+nl = ["\\<NL>"] if "\\\n" in text else (["<NL>"] if "\n" in text else [])
+b = (["<<"] if "<<" in text else []) + (["$'"] if "$'" in text else []) + nl + (["\\x01"] if Q in text else []) + bare(text)
 print(" ".join(b))
 sys.exit(1 if b else 0)
 PY
@@ -1189,6 +1194,22 @@ sh_runs="$(grep -c "^ran$" "$T/ansi.calls" 2>/dev/null)"
 env -i PATH="$T/kwbin:/usr/bin:/bin" /bin/bash -c "$ctl" </dev/null >/dev/null 2>&1
 check "...$ctl starts a program named evil under bash (sh: ${sh_runs:-0} runs), and the audit refuses it by its \$'" \
   '[ "$(grep -c "^ran$" "$T/ansi.calls" 2>/dev/null)" -gt "${sh_runs:-0}" ] && [ "$(python3 -I "$T/audit.py" "$ctl")" = "\$'"'"'" ]'
+# (xreview r1 on #41) a line splice: bash drops backslash-newline before quoting, so this is the line above again and
+# runs evil under bash (dash 0.5.12 does not); the scan kept the backslash, saw no $', and passed it. And a plain newline
+# ends a command under both shells. Each is executed with evil first on PATH, then the audit must refuse it by name.
+NL='
+'
+ctl="/usr/bin/printf \$\\${NL}'\\''; evil # '"; rm -f "$T/ansi.calls"
+env -i PATH="$T/kwbin:/usr/bin:/bin" /bin/sh -c "$ctl" </dev/null >/dev/null 2>&1
+sh_runs="$(grep -c "^ran$" "$T/ansi.calls" 2>/dev/null)"
+env -i PATH="$T/kwbin:/usr/bin:/bin" /bin/bash -c "$ctl" </dev/null >/dev/null 2>&1
+check "...a \$ + backslash-newline + '\\''; evil # ' splice starts evil under bash (sh: ${sh_runs:-0} runs), and the audit refuses it by its splice" \
+  '[ "$(grep -c "^ran$" "$T/ansi.calls" 2>/dev/null)" -gt "${sh_runs:-0}" ] && [ "$(python3 -I "$T/audit.py" "$ctl")" = "\\<NL>" ]'
+ctl="/usr/bin/true${NL}evil"; rm -f "$T/ansi.calls"
+env -i PATH="$T/kwbin:/usr/bin:/bin" /bin/sh -c "$ctl" </dev/null >/dev/null 2>&1
+env -i PATH="$T/kwbin:/usr/bin:/bin" /bin/bash -c "$ctl" </dev/null >/dev/null 2>&1
+check "...true + newline + evil starts evil under sh and bash, and the audit refuses it by its newline" \
+  '[ "$(grep -c "^ran$" "$T/ansi.calls" 2>/dev/null)" = 2 ] && [ "$(python3 -I "$T/audit.py" "$ctl")" = "<NL>" ]'
 check "...and \$' is refused wherever it appears" '[ "$(python3 -I "$T/audit.py" "/usr/bin/printf \"\$'"'"'x'"'"'\"")" = "\$'"'"'" ]'
 
 # --- #37 (#36 r6 #3): install runs the settings verdict --check runs, before it writes anything ---------------------
