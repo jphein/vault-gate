@@ -243,7 +243,7 @@ RC_FILES=("$HOME/.bashrc" "$HOME/.profile")
 for rcfile in "$HOME/.bash_profile" "$HOME/.bash_login"; do
     if [ -e "$rcfile" ] || [ -L "$rcfile" ]; then RC_FILES+=("$rcfile"); fi
 done
-# rc_block FILE: the one vault-gate block, FIRST in the file. The rest of the file runs inside it, as a nested '.' (a
+# rc_block FILE [HOMEDIR]: the one vault-gate block, FIRST in the file. The rest of the file runs inside it, as a nested '.' (a
 # per-file guard, this shell's PID, tells the nested read to skip the block), so nothing written there can skip the
 # lines after: a 'return' anywhere in it, written out or built at run time, under any condition, only ends the nested
 # read. Then, in bash, the block takes bash's own state back, whatever the file did and however it was spelled: posix
@@ -254,7 +254,12 @@ done
 # sets it and set +o posix unsets it, so it also says whether posix mode was on). A failed assignment would abandon the
 # rest of the block (bash ends the whole compound command), so each assignment after the nested read is tried in a
 # subshell first, POSIXLY_CORRECT before posix mode and the guard and PATH in it; bash that cannot be taken back (a
-# read-only POSIXLY_CORRECT, guard, PATH or builtin-named function) ends the shell, exit 97: fail closed. Then
+# read-only POSIXLY_CORRECT, guard, PATH or builtin-named function) ends the shell, exit 97: fail closed. In posix
+# mode, functions named echo and exit go first (one of them read-only: exit 97 with no message, as echo cannot be
+# trusted), then the other builtin-named ones, declare among them; then declare -p must show PATH, POSIXLY_CORRECT
+# and the guard with no attribute but export (a nameref, integer, case or array one makes an assignment store
+# something else, or elsewhere): exit 97 otherwise. The home folder is written into the block (HOMEDIR, the home it
+# is installed for), so a HOME changed by the file cannot move the repair; PATH is checked again last. Then
 # ~/.local/bin goes first, a bw alias, function or remembered path is dropped, a closing check (still in posix mode)
 # confirms PATH, traps, functrace and extdebug, and POSIXLY_CORRECT and posix mode are put back as they were. POSIX
 # sh: dash reads .profile too (the bash part is skipped there: BASH_VERSINFO is bash's, read-only; dash's exit is a
@@ -264,61 +269,83 @@ done
 # that follows it, these included, and a function named exit can stand in for the exit 97 that comes before posix
 # mode; rc_scan refuses what it can read, and rc_resolves looks for both in the shells it starts, a terminal on stdin
 # among them.
+# sq TEXT: TEXT single-quoted for sh and bash alike
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+# rc_fail WHY: the block's fail-closed line
+rc_fail() { printf 'echo "vault-gate: %s, so PATH cannot be trusted: exiting" >&2; exit 97' "$1"; }
+# rc_attr NAME EMPTY_OK: the block's check that NAME carries no attribute but export (declare -p in posix mode, with
+# no function named declare left)
+rc_attr() {
+    printf '%s\n' "                case \"\$(declare -p $1 2>/dev/null)\" in" \
+        "                    ${2:+''|}'declare -- $1='*|'declare -x $1='*) ;;" \
+        "                    *) $(rc_fail "$1 carries an attribute (read-only, a nameref, integer, case or array)") ;;" \
+        "                esac"
+}
 rc_block() {
-    local name="${1##*/}" var
+    local name="${1##*/}" home="${2:-$HOME}" var lb f
     var="__vault_gate_$(printf '%s' "${name#.}" | tr -c 'A-Za-z0-9' _)"
+    lb="$(sq "$home/.local/bin")"; f="$(sq "$home/$name")"
     printf '%s\n' "$PATH_MARKER_BEGIN" \
         "# Keep this block first: the rest of this file runs inside it (a nested '.'), so a 'return' there cannot skip" \
         "# the lines below. Then bash's own state is taken back (traps, functrace, extdebug, functions named like the" \
-        "# builtins used here), ~/.local/bin goes first and any bw alias, function or remembered path is dropped." \
+        "# builtins used here, attributes on what it assigns), ~/.local/bin goes first and any bw alias, function or" \
+        "# remembered path is dropped. The home folder is written out: a HOME changed above cannot move it." \
         "case \"\${$var:-}\" in" \
         "    \"\$\$\") ;;" \
         "    *)" \
         "        $var=\$\$" \
-        "        . \"\$HOME/$name\" || :" \
+        "        . $f || :" \
         "        case \"\${BASH_VERSINFO-}\" in" \
         "            ?*)" \
         "                ( POSIXLY_CORRECT=y ) 2>/dev/null \\" \
-        "                    || { echo \"vault-gate: POSIXLY_CORRECT is read-only (bash cannot be taken back), so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "                    || { $(rc_fail 'POSIXLY_CORRECT is read-only (bash cannot be taken back)'); }" \
         "                case \"\${POSIXLY_CORRECT+s}\" in" \
         "                    s) POSIXLY_CORRECT=\"s\$POSIXLY_CORRECT\" ;;" \
         "                    *) POSIXLY_CORRECT=u ;;" \
         "                esac" \
         "                case \":\$SHELLOPTS:\" in" \
         "                    *:posix:*) ;;" \
-        "                    *) echo \"vault-gate: bash cannot be put in posix mode here, so PATH cannot be trusted: exiting\" >&2; exit 97 ;;" \
+        "                    *) $(rc_fail 'bash cannot be put in posix mode here') ;;" \
         "                esac" \
         "                trap - RETURN DEBUG ERR" \
         "                set +T" \
-        "                unset -f return exit unset export unalias shopt hash set trap bw \\" \
-        "                    || { echo \"vault-gate: a read-only function stands in for a builtin, so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
-        "                shopt -u extdebug 2>/dev/null" \
-        "                unset 'BASH_ALIASES[bw]' 2>/dev/null ;;" \
+        "                unset -f echo exit 2>/dev/null || exit 97" \
+        "                unset -f return unset export unalias shopt hash set trap declare bw \\" \
+        "                    || { $(rc_fail 'a read-only function stands in for a builtin'); }" \
+        "                shopt -u extdebug 2>/dev/null"
+    rc_attr PATH empty-ok
+    rc_attr POSIXLY_CORRECT
+    rc_attr "$var" empty-ok
+    printf '%s\n' "                ;;" \
         "        esac" \
-        "        ( $var=; PATH=\"\$HOME/.local/bin:\$PATH\" ) 2>/dev/null \\" \
-        "            || { echo \"vault-gate: a read-only $var or PATH would stop this block halfway, so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "        ( $var=; PATH=$lb\":\$PATH\" ) 2>/dev/null \\" \
+        "            || { $(rc_fail "a read-only $var or PATH would stop this block halfway"); }" \
         "        $var=" \
         "        case \"\$PATH\" in" \
-        "            \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;" \
-        "            *) PATH=\"\$HOME/.local/bin:\$PATH\" ;;" \
+        "            $lb|$lb:*) ;;" \
+        "            *) PATH=$lb\":\$PATH\" ;;" \
         "        esac" \
         "        export PATH 2>/dev/null || :" \
         "        unalias bw 2>/dev/null || :" \
         "        unset -f bw 2>/dev/null || :" \
         "        hash -r 2>/dev/null || :" \
         "        case \"\$PATH\" in" \
-        "            \"\$HOME/.local/bin\"|\"\$HOME/.local/bin:\"*) ;;" \
-        "            *) echo \"vault-gate: ~/.local/bin is not first after the repair, so PATH cannot be trusted: exiting\" >&2; exit 97 ;;" \
+        "            $lb|$lb:*) ;;" \
+        "            *) $(rc_fail '~/.local/bin is not first after the repair') ;;" \
         "        esac" \
         "        case \"\${BASH_VERSINFO-}\" in" \
         "            ?*)" \
-        "                case \$- in *T*) echo \"vault-gate: functrace is still on, so PATH cannot be trusted: exiting\" >&2; exit 97 ;; esac" \
-        "                case \"\$(trap -p RETURN DEBUG ERR)\" in *\"trap -- '\"*) echo \"vault-gate: a RETURN, DEBUG or ERR trap is still set, so PATH cannot be trusted: exiting\" >&2; exit 97 ;; esac" \
-        "                ! shopt -q extdebug 2>/dev/null || { echo \"vault-gate: extdebug is still on, so PATH cannot be trusted: exiting\" >&2; exit 97; }" \
+        "                case \$- in *T*) $(rc_fail 'functrace is still on') ;; esac" \
+        "                case \"\$(trap -p RETURN DEBUG ERR)\" in *\"trap -- '\"*) $(rc_fail 'a RETURN, DEBUG or ERR trap is still set') ;; esac" \
+        "                ! shopt -q extdebug 2>/dev/null || { $(rc_fail 'extdebug is still on'); }" \
         "                case \"\$POSIXLY_CORRECT\" in" \
         "                    s*) POSIXLY_CORRECT=\"\${POSIXLY_CORRECT#s}\" ;;" \
         "                    *) unset POSIXLY_CORRECT ;;" \
         "                esac ;;" \
+        "        esac" \
+        "        case \"\$PATH\" in" \
+        "            $lb|$lb:*) ;;" \
+        "            *) $(rc_fail '~/.local/bin is not first once posix mode is put back') ;;" \
         "        esac" \
         "        return 0 2>/dev/null || exit 0 ;;" \
         "esac" \
@@ -337,7 +364,7 @@ rc_body() {
 rc_wanted() {
     local body
     body="$(rc_body "$1")"
-    rc_block "$1"
+    rc_block "$1" "${2:-}"
     if [ -n "$body" ]; then printf '\n%s\n' "$body"; fi
 }
 # rc_current FILE: the file opens with the current block, and holds no other vault-gate marker line (what follows the
@@ -383,8 +410,8 @@ rc_scan() {
             if (s ~ /extdebug|functrace/ || q ~ /extdebug|functrace/) hit("subverts", "extdebug or functrace")
             if (s ~ W "set[[:space:]]+[-+][A-Za-z]*T" || q ~ W "set[[:space:]]+[-+][A-Za-z]*T") hit("subverts", "set -T")
             if (s ~ C "enable[[:space:]]" || q ~ C "enable[[:space:]]") hit("subverts", "enable")
-            if (s ~ W "(function[[:space:]]+)?(return|builtin|unalias|unset|hash|export|command|exit|trap|shopt|set|type|printf|case|source|eval|bw)[[:space:]]*\\(\\)" \
-                || s ~ W "function[[:space:]]+(return|builtin|unalias|unset|hash|export|command|exit|trap|shopt|set|type|printf|source|eval|bw)([[:space:]{(]|$)")
+            if (s ~ W "(function[[:space:]]+)?(return|builtin|unalias|unset|hash|export|command|exit|trap|shopt|set|type|printf|echo|declare|case|source|eval|bw)[[:space:]]*\\(\\)" \
+                || s ~ W "function[[:space:]]+(return|builtin|unalias|unset|hash|export|command|exit|trap|shopt|set|type|printf|echo|declare|source|eval|bw)([[:space:]{(]|$)")
                 hit("subverts", "a function named like a builtin")
             if (s ~ W "(readonly|declare[[:space:]]+-[A-Za-z]*r[A-Za-z]*|typeset[[:space:]]+-[A-Za-z]*r[A-Za-z]*)[[:space:]]+([^#]*[[:space:]])?PATH" E)
                 hit("subverts", "a read-only PATH")
@@ -393,6 +420,18 @@ rc_scan() {
             if (q ~ W "(readonly|declare|typeset|local|export)" E && q ~ /(__vault_gate_|__vg_|POSIXLY_CORRECT)/ \
                 && (q ~ W "readonly" E || q ~ /(declare|typeset|local|export)[[:space:]]+-[A-Za-z]*r/))
                 hit("subverts", "a read-only variable the block assigns")
+            # a nameref (declared on one of these names, or pointing at one), an integer, case or array attribute on
+            # PATH, HOME, POSIXLY_CORRECT, the guard or a __vg_ name: an assignment would store something else, or
+            # elsewhere (readonly is the rule above)
+            if (q ~ C "(declare|typeset|local)[[:space:]]+-") {
+                rest = q; sub(/^.*(declare|typeset|local)[[:space:]]+/, "", rest); fl = ""
+                while (match(rest, /^[-+][A-Za-z]+[[:space:]]*/)) { if (substr(rest, 1, 1) == "-") fl = fl substr(rest, 2, RLENGTH - 1); rest = substr(rest, RLENGTH + 1) }
+                sub(/[;&|#].*$/, "", rest)
+                N = "(PATH|HOME|POSIXLY_CORRECT|__vault_gate_[A-Za-z0-9_]*|__vg_[A-Za-z0-9_]*)"
+                if ((fl ~ /n/ && rest ~ "(^|[[:space:]=])" N "([[:space:]=)]|$)") \
+                    || (fl ~ /[ilauA]/ && rest ~ "(^|[[:space:]])" N "([[:space:]=]|$)"))
+                    hit("subverts", "an attribute on a variable the block depends on")
+            }
             if (s ~ W "eval" E) hit("unscanned", "eval")
             if (s ~ C "\"?(\\$|`)") hit("unscanned", "a command word built from an expansion")
             t = s
@@ -444,6 +483,7 @@ rc_resolves() (
     probe='r="$(command -v bw)"; s=ok
 case "$(trap -p RETURN DEBUG ERR)" in *"trap -- '\''"*) s="a RETURN, DEBUG or ERR trap is set" ;; esac
 shopt -q extdebug && s="extdebug is on"
+case "$(declare -p PATH 2>/dev/null)" in ""|"declare -x PATH="*|"declare -- PATH="*) ;; *) s="PATH carries an attribute" ;; esac
 case $- in *T*) s="functrace is on" ;; esac
 for b in return builtin unalias unset hash export command exit; do [ "$(type -t "$b")" = builtin ] || s="$b is not the builtin"; done
 printf "\nvault-gate-resolved:%s\nvault-gate-state:%s\n" "$r" "$s"'
@@ -515,7 +555,7 @@ rc_farm() {
         ln -s -- "$e" "$d/.local/bin/${e##*/}"
     done
     printf '#!/bin/sh\nexit 97\n' > "$d/.local/bin/bw"; chmod 755 "$d/.local/bin/bw"
-    for e in "${RC_FILES[@]}"; do rc_wanted "$e" > "$d/${e##*/}"; done
+    for e in "${RC_FILES[@]}"; do rc_wanted "$e" "$d" > "$d/${e##*/}"; done
 }
 # settings_verdict check|install: the settings Claude Code merges, judged; good/wrong lines, drift=1 on any wrong. --check
 # and install run the same verdict: install before it writes anything, counting the registration it is about to make.
@@ -667,8 +707,9 @@ PYEOF
     # What --check cannot see, said rather than passed over
     if [ "$pinned" = 1 ]; then echo "NOT COVERED  the settings of folders other than $PWD and those above it: a disableAllHooks there is beaten by the managed hook"
     else echo "NOT COVERED  the settings of folders other than $PWD and those above it: a .claude/settings*.json there with disableAllHooks turns the hook off for sessions started there (only a hook in managed settings survives that; run --check from that folder to read it)"; fi
+    echo "NOT COVERED  rc code left to run later, after the block (PROMPT_COMMAND, a function or alias that changes PATH when called, a trap on another signal): the hook's matcher, not the PATH order, decides there"
     echo "NOT COVERED  how Claude Code itself is started: --settings, --safe-mode, --bare, CLAUDE_CONFIG_DIR and the environment it hands its hooks, a workspace not yet trusted"
-    echo "NOT COVERED  rc code that changes bash itself from inside eval or a file read through a path built at run time (refused unless VAULT_GATE_RC_UNSCANNED_OK; the block takes traps, functrace, extdebug and builtin-named functions back at run time, but not a DEBUG trap with extdebug, nor a function named exit when POSIXLY_CORRECT is read-only; the measured shells look for those)"
+    echo "NOT COVERED  rc code that changes bash itself from inside eval or a file read through a path built at run time (refused unless VAULT_GATE_RC_UNSCANNED_OK; the block takes traps, functrace, extdebug and builtin-named functions back at run time, but not a DEBUG trap with extdebug, nor a function named exit when POSIXLY_CORRECT is read-only or a nameref; the measured shells look for those)"
 }
 # --- --check: one line per thing, nothing written, nothing that is hashed is run -------------------------------------
 if [ "$MODE" = check ]; then

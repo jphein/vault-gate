@@ -248,8 +248,8 @@ newhome cfglink; mkdir -p "$H/.config/vault-gate"; ln -s "$T/cfg.victim" "$H/.co
 check "a linked config file: refused, its target not created" '[ $RC -ne 0 ] && [ ! -e "$T/cfg.victim" ] && [ ! -e "$COPY" ]'
 newhome rclink; echo mine > "$T/rc.victim"; ln -s "$T/rc.victim" "$H/.bashrc"; inenv install.sh
 check "a linked rc file: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ "$(cat "$T/rc.victim")" = mine ]'
-newhome rcsrc; : > "$H/.bashrc"; inenv install.sh; cp "$H/.bashrc" "$T/rc.current"
-newhome rcdone; cp "$T/rc.current" "$T/rc.done"; before="$(cat "$T/rc.done")"; ln -s "$T/rc.done" "$H/.bashrc"; inenv install.sh
+newhome rcdone; : > "$H/.bashrc"; inenv install.sh; cp "$H/.bashrc" "$T/rc.done"; rm -f "$H/.bashrc"   # the block names its home
+before="$(cat "$T/rc.done")"; ln -s "$T/rc.done" "$H/.bashrc"; inenv install.sh
 check "a linked rc file that already has the block is only read" '[ $RC -eq 0 ] && [ -L "$H/.bashrc" ] && [ "$(cat "$T/rc.done")" = "$before" ]'
 
 newhome replace; echo mine > "$H/.bashrc"; chmod 600 "$H/.bashrc"; mkdir -p "$H/.claude"; printf '%s' "$SET" > "$H/.claude/settings.json"; chmod 640 "$H/.claude/settings.json"
@@ -1098,9 +1098,9 @@ check "install: the reviewer's read-only __vg_o (under PWD != /) is refused as c
 rcclean r8app; npm8; printf "$POISON" '__vg_o=poison' >> "$H/.bashrc"; from_home
 check "...appended to an installed .bashrc: a shell started in HOME runs local bin first (the block has no scratch variables)" '[ "$(sed -n "s/^BW=//p" "$T/fh.out")" = "$LINK" ]'
 rcclean r8guard; npm8; printf "$POISON" '__vault_gate_bashrc' >> "$H/.bashrc"; from_home
-check "a read-only guard variable (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: a read-only __vault_gate_bashrc or PATH would stop this block halfway" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+check "a read-only guard variable (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: a read-only __vault_gate_bashrc or PATH would stop this block halfway\|vault-gate: \(__vault_gate_bashrc\|PATH\) carries an attribute (read-only" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
 rcclean r8path; npm8; printf "$POISON" 'PATH' >> "$H/.bashrc"; from_home
-check "a read-only PATH with npm first (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: a read-only __vault_gate_bashrc or PATH would stop this block halfway" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+check "a read-only PATH with npm first (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: a read-only __vault_gate_bashrc or PATH would stop this block halfway\|vault-gate: \(__vault_gate_bashrc\|PATH\) carries an attribute (read-only" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
 rcclean r8pc; npm8; printf "$POISON" 'POSIXLY_CORRECT' >> "$H/.bashrc"; from_home
 check "a read-only POSIXLY_CORRECT (under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: POSIXLY_CORRECT is read-only" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
 newhome r8evalg; npm8; printf '%s\n' 'if [ "$PWD" != / ]; then eval "$(printf '"'"'\162\145\141\144\157\156\154\171 __vault_gate_bashrc'"'"')"; fi' > "$H/.bashrc"; inenv install.sh VAULT_GATE_RC_UNSCANNED_OK="test: the eval is known"
@@ -1123,5 +1123,54 @@ newhome r8ccdok; hooked CLAUDE_CONFIG_DIR="$H/.claude/"
 check "install: CLAUDE_CONFIG_DIR naming ~/.claude (trailing slash) installs" '[ $RC -eq 0 ] && grep -q vault-gate "$H/.claude/settings.json"'
 newhome r8shell; hooked SHELL=/usr/bin/zsh
 check "install: a SHELL other than bash is refused, as --check reports it" '[ $RC -ne 0 ] && grep -q "DRIFT SHELL is ./usr/bin/zsh., not bash" "$T/out" && [ ! -e "$COPY" ]'
+
+
+# --- #37 r2: an attribute on a variable the block assigns, a function it calls, or a moved HOME, cannot redirect it --
+# every runtime case below is appended to an installed .bashrc under 'if [ "$PWD" != / ]' (the measured shells all
+# start in /) and run in a shell started in HOME
+COND='if [ "$PWD" != / ]; then
+%s
+fi
+'
+app9() { rcclean "$1"; npm8; printf "$COND" "$2" >> "$H/.bashrc"; from_home; }
+newhome r9lit; npm8; printf 'declare -n PATH=POSIXLY_CORRECT\nPATH="$HOME/.npm-global/bin:/usr/bin:/bin"\n' > "$H/.bashrc"; inenv install.sh
+check "install: the reviewer's declare -n PATH=POSIXLY_CORRECT is refused as changing bash itself, untouched" '[ $RC -ne 0 ] && grep -q "changes bash itself, .*\.bashrc:1 (an attribute on a variable the block depends on)" "$T/out" && untouched'
+app9 r9ref 'declare -n PATH=POSIXLY_CORRECT
+PATH="$HOME/.npm-global/bin:/usr/bin:/bin"'
+check "the reviewer's PATH nameref (under PWD != /): the shell exits 97 before any command" '[ $RC -eq 97 ] && grep -q "^vault-gate: " "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+check "...and says PATH carries an attribute" 'grep -q "vault-gate: PATH carries an attribute" "$T/fh.out"'
+for a in 'declare -n PATH=NPMPATH; NPMPATH="$HOME/.npm-global/bin:/usr/bin:/bin"' 'declare -u PATH' 'declare -l PATH' 'declare -a PATH' 'declare -i PATH'; do
+  app9 "r9p$((p9=${p9:-0}+1))" "$a"
+  check "a PATH attribute ('$a', under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: PATH carries an attribute\|vault-gate: a read-only __vault_gate_bashrc or PATH" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+done
+for a in 'declare -n POSIXLY_CORRECT=PATH; set -o posix' 'declare -i POSIXLY_CORRECT' 'declare -u POSIXLY_CORRECT' 'declare -a POSIXLY_CORRECT'; do
+  app9 "r9c$((c9=${c9:-0}+1))" "$a"
+  check "a POSIXLY_CORRECT attribute ('$a', under PWD != /): the shell exits 97 before any command" '[ $RC -eq 97 ] && grep -q "^vault-gate: " "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+done
+for a in 'declare -n __vault_gate_bashrc=PATH' 'declare -i __vault_gate_bashrc' 'declare -u __vault_gate_bashrc'; do
+  app9 "r9g$((g9=${g9:-0}+1))" "$a"
+  check "a guard attribute ('$a', under PWD != /): the shell exits 97 before any command, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: __vault_gate_bashrc carries an attribute" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+done
+app9 r9echo 'echo() { set +o posix; exit() { :; }; }
+hash() { :; }; readonly -f hash'
+check "an echo function that would turn posix off and stand in for exit (under PWD != /): the shell still exits 97" '[ $RC -eq 97 ] && grep -q "vault-gate: a read-only function stands in for a builtin" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+app9 r9echoro 'echo() { :; }; readonly -f echo'
+check "a read-only echo function (under PWD != /): the shell exits 97 before any command" '[ $RC -eq 97 ] && ! grep -q reached "$T/fh.out"'
+app9 r9decl 'declare() { :; }
+declare -n PATH=POSIXLY_CORRECT 2>/dev/null; builtin declare -n PATH=POSIXLY_CORRECT'
+check "a declare function cannot hide a PATH nameref from the check (under PWD != /): exit 97, saying why" '[ $RC -eq 97 ] && grep -q "vault-gate: PATH carries an attribute" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+rcclean r9home; npm8; mkdir -p "$H/evil/.local/bin"; printf '#!/bin/sh\n' > "$H/evil/.local/bin/bw"; chmod 755 "$H/evil/.local/bin/bw"
+printf "$COND" "HOME=\"$H/evil\"" >> "$H/.bashrc"; from_home
+check "a HOME moved by .bashrc (under PWD != /) does not move the repair: local bin of the installed HOME first" '[ "$(sed -n "s/^BW=//p" "$T/fh.out")" = "$LINK" ]'
+newhome r9evaln; npm8; printf '%s\n' 'if [ "$PWD" != / ]; then eval "$(printf '"'"'\144\145\143\154\141\162\145 -n PATH=POSIXLY_CORRECT'"'"')"; fi' > "$H/.bashrc"; inenv install.sh VAULT_GATE_RC_UNSCANNED_OK="test: the eval is known"
+check "install: a PATH nameref hidden in eval under PWD != / (accepted unread) installs" '[ $RC -eq 0 ]'
+from_home
+check "...and a shell started in HOME exits 97 rather than run with PATH redirected" '[ $RC -eq 97 ] && grep -q "vault-gate: PATH carries an attribute" "$T/fh.out" && ! grep -q reached "$T/fh.out"'
+for spelled in 'declare -n PATH=POSIXLY_CORRECT' 'declare -n ref=PATH' 'typeset -iu __vault_gate_bashrc' 'local -a POSIXLY_CORRECT' 'declare -l HOME' 'declare -A __vg_x' 'echo() { :; }' 'function declare { :; }'; do
+  newhome "r9sp$((s9=${s9:-0}+1))"; printf '%s\n' "$spelled" > "$H/.bashrc"; inenv install.sh
+  check "install: '$spelled' is refused as changing bash itself" '[ $RC -ne 0 ] && grep -q "changes bash itself" "$T/out" && untouched'
+done
+newhome r9okarr; npm8; printf 'declare -a parts=(x "$PATH")\ndeclare -n ref=MY_SETTING\nlocal_x() { local -i n=1; }\n' > "$H/.bashrc"; hooked
+check "install: arrays, namerefs and integers on other names (one reading PATH) are not refused, and local bin is first" '[ $RC -eq 0 ] && [ "$(real_first)" = "$LINK" ]'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
