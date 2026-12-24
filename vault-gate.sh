@@ -50,6 +50,14 @@ case "$STATUS_TIMEOUT" in
     [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
     *) STATUS_TIMEOUT=15 ;;
 esac
+# >>> vg_caps: install.sh's HOOK_TIMEOUT (300 s) is derived from these caps (HOOK_WAIT_BOUND); an override above one
+# would let Claude Code cut the hook mid-window, so it is held to the cap, with one line (tests/install.sh runs this)
+MAX_WAIT_CAP=120
+STATUS_TIMEOUT_CAP=15
+DESKTOPS_CAP=3
+[ "$MAX_WAIT" -le "$MAX_WAIT_CAP" ] || { echo "VAULT: VAULT_GATE_MAX_WAIT=$MAX_WAIT is held to $MAX_WAIT_CAP s: the hook's timeout allows no more." >&2; MAX_WAIT=$MAX_WAIT_CAP; }
+[ "$STATUS_TIMEOUT" -le "$STATUS_TIMEOUT_CAP" ] || { echo "VAULT: VAULT_GATE_STATUS_TIMEOUT=$STATUS_TIMEOUT is held to $STATUS_TIMEOUT_CAP s: the hook's timeout allows no more." >&2; STATUS_TIMEOUT=$STATUS_TIMEOUT_CAP; }
+# <<< vg_caps
 # Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait;
 # date +%s only where uptime is missing. VAULT_GATE_UPTIME: another file, for tests.
 UPTIME_FILE="${VAULT_GATE_UPTIME:-/proc/uptime}"
@@ -142,6 +150,14 @@ vg_config() {
 }
 # <<< vg_config
 vg_config "$CONFIG_FILE"
+# >>> vg_desktops: the desktops a headless host probes, at most DESKTOPS_CAP of them (each probe may take its 4 s
+# connect timeout; the hook's timeout is derived for that many). Split on blanks, never globbed.
+read -r -a DESKTOPS <<< "${REMOTE_DESKTOP:-${REMOTE_DESKTOPS:-katana wakizashi}}"
+if [ "${#DESKTOPS[@]}" -gt "$DESKTOPS_CAP" ]; then
+    echo "VAULT: ${#DESKTOPS[@]} desktops configured; probing the first $DESKTOPS_CAP: the hook's timeout allows no more." >&2
+    DESKTOPS=("${DESKTOPS[@]:0:$DESKTOPS_CAP}")
+fi
+# <<< vg_desktops
 
 # Lane hosts never unlock the vault (Sen 2026-11-17): a secret reaches a lane host only as a 0600 file the lead places.
 # A host with no vault CLI, or whose own (unsynced) config says LANE_HOST=1, refuses at once: no window, no card.
@@ -200,13 +216,16 @@ cli_status() {   # cli_status <secs> [token]: "unlocked", "locked", "unauthentic
 }
 
 token_clear() {   # clear ONLY the value we found stale, under the lock the publisher (vault-unlock.sh) also takes
-    local stale="$1"   # token_clear <token> [secs]: with secs, each keyring call is bounded to that many seconds
-    local bound=()
-    [ -n "${2:-}" ] && bound=(timeout -k 1 "$2")
+    local stale="$1"   # token_clear <token> [deadline]: with the wait's deadline, each keyring call is bounded by the
+    # time left WHEN IT STARTS (now_left after the lock, and again before the clear): one reading taken before the
+    # lock let a 5 s lock wait and a slow lookup each reuse it, about LEFT + 7 s past the deadline (xreview r1, #38)
     (
         flock -w 5 8 || exit 0
+        local bound=()
+        [ -z "${2:-}" ] || { DEADLINE="$2"; now_left; bound=(timeout -k 1 "$LEFT"); }   # recompute: after the lock
         # clear only the backend(s) that actually hold the stale value: a fresh token in the other one survives
         if [ "$STORAGE" = "keyring" ] && [ "$("${bound[@]}" secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)" = "$stale" ]; then
+            [ -z "${2:-}" ] || { now_left; bound=(timeout -k 1 "$LEFT"); }   # recompute: before the clear
             "${bound[@]}" secret-tool clear service vault-gate account bw-session 2>/dev/null || true
         fi
         if [ -f "$SESSION_FILE" ] && [ "$(cat "$SESSION_FILE")" = "$stale" ]; then
@@ -309,7 +328,7 @@ else
         SSH="${VAULT_GATE_SSH:-ssh}"
         pick_desktop() {   # the unlocked desktop with the most recent input; else the first reachable; else none
             local h best="" best_idle="" out idle locked
-            for h in ${REMOTE_DESKTOP:-${REMOTE_DESKTOPS:-katana wakizashi}}; do
+            for h in "${DESKTOPS[@]}"; do
                 out=$("$SSH" -o BatchMode=yes -o ConnectTimeout=4 "$h" 'gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null; gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive 2>/dev/null' 2>/dev/null) || continue
                 idle=$(sed -n 's/.*uint64 \([0-9][0-9]*\).*/\1/p' <<<"$out" | head -1); locked=$(grep -oE '\((true|false),\)' <<<"$out" | grep -oE 'true|false')
                 [ -n "$idle" ] || idle=999999999; [ "$locked" = true ] && idle=$((idle + 1000000000))   # a locked screen loses to any unlocked one
@@ -412,9 +431,10 @@ fi
 
 # MAX_WAIT is seconds by the clock, not a count of polls: a slow poll (a keyring lookup, the CLI's status) used to
 # stretch the wait well past MAX_WAIT. The wait now ends at the first check after the deadline, and the poll's keyring
-# lookup, status call and stale-token clear are each bounded by the time left (at least 1 s; the clear's lock wait is
-# 5 s), so the overrun is bounded too. The steps before the wait (the first token check, the desktop probe, opening
-# the window) are outside MAX_WAIT.
+# lookup, status call and stale-token clear are each bounded by the time left, read again as each call starts (at
+# least 1 s; the clear's lock wait is 5 s), so the overrun is bounded too: the call that crosses the deadline ends
+# within 1 + 1 s of it and every later one gets 1 s (install.sh's 14 s last-poll term). The steps before the wait
+# (the first token check, the desktop probe, opening the window) are outside MAX_WAIT.
 DEADLINE=""
 now_left; WAIT_START=$NOW
 DEADLINE=$((WAIT_START + MAX_WAIT))
@@ -430,7 +450,7 @@ while now_left; [ "$NOW" -lt "$DEADLINE" ]; do
             echo "VAULT: Unlocked successfully. Proceeding." >&2
             exit 0
         fi
-        case "$VERIFY" in locked|unauthenticated) now_left; token_clear "$TOKEN" "$LEFT" ;; esac   # only a definite bad token is cleared
+        case "$VERIFY" in locked|unauthenticated) token_clear "$TOKEN" "$DEADLINE" ;; esac   # only a definite bad token is cleared
     fi
 
     if [ -f "$STATUS_FILE" ]; then

@@ -298,6 +298,42 @@ for c in hangclear slowcli; do
     && ok "a poll's $c is bounded by the time left: MAX_WAIT=3, ended in ${el}s" \
     || bad "a poll's $c ran past the deadline: took ${el}s (limit $lim) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 done
+# The stale-token clear in the wait is bounded by the time left when EACH of its keyring calls starts, not by one
+# reading taken before its lock (xreview r1 on #38): a lock wait (up to 5 s) and a slow lookup that still finds the
+# stale token used to leave the clear the whole earlier reading, so one poll ran about LEFT + 7 s past the deadline,
+# not the 14 s last-poll term install.sh derives the hook timeout from. Here the first lookup in the wait holds the
+# token lock 4 s, the clear's own lookup takes 18 s and finds the stale token, the clear hangs 60 s, MAX_WAIT=24.
+# From that first poll the gate must end within MAX_WAIT + the term (24 + 14 = 38). One reading: about
+# 4 + 18 + (24 + 1) + 1 = 48 s; recomputed: about 24 + 1 + 1. The lookup before the wait finds nothing, so nothing
+# runs unbounded before it.
+LC="$T/lateclear"; mkdir -p "$LC"; rm -f "$LC/n" "$LC/t2" "$LC/cleared"
+cat > "$LC/secret-tool" <<S
+#!/bin/sh
+case "\$1" in
+  lookup) n=\$(( \$(cat "$LC/n" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "$LC/n"
+    case "\$n" in
+      1) exit 1 ;;
+      2) date +%s > "$LC/t2"; flock "$T/run/vault-gate.tokenlock" sleep 4 </dev/null >/dev/null 2>&1 & sleep 0.5; echo stale-tok; exit 0 ;;
+      3) sleep 18; echo stale-tok; exit 0 ;;
+      *) exit 1 ;;
+    esac ;;
+  clear) echo clear >> "$LC/cleared"; sleep 60; exit 0 ;;
+  store) cat >/dev/null; exit 1 ;;
+esac
+exit 1
+S
+printf '#!/bin/sh\necho %s\n' "'{\"status\":\"locked\"}'" > "$LC/bw"; chmod +x "$LC/secret-tool" "$LC/bw"
+lc_term=$(sed -n 's/^# *\([0-9][0-9]*\)  vault-gate\.sh: the last poll.*/\1/p' "$R/install.sh")
+rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"; rm -f "$T/run/bw-session-token"
+out=$(run env PATH="$LC:$T/bin:$PATH" VAULT_GATE_BW="$LC/bw" VAULT_GATE_MAX_WAIT=24); rc=$?; e1=$(date +%s)
+el=$(( e1 - $(cat "$LC/t2" 2>/dev/null || echo "$e1") ))
+if [ -z "$lc_term" ] || [ ! -s "$LC/t2" ] || [ ! -s "$LC/cleared" ]; then
+  bad "late clear: the test did not run its path (term '${lc_term}', first poll $([ -s "$LC/t2" ] && echo seen || echo missing), clear $([ -s "$LC/cleared" ] && echo reached || echo 'not reached')) out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+elif [ $rc -eq 2 ] && grep -q "timed out after 24s" <<<"$out" && [ "$el" -le $(( 24 + lc_term )) ]; then
+  ok "a slow stale-token clear is bounded by the time left at each call: lock 4 s, lookup 18 s, MAX_WAIT=24, ended ${el}s after the first poll (limit $(( 24 + lc_term )))"
+else
+  bad "a slow stale-token clear ran past the deadline + ${lc_term} s: ${el}s after the first poll (limit $(( 24 + lc_term ))) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+fi
 # A clock reading that is not a number blocks (exit 2, one line), never shell arithmetic: a garbage uptime file, and
 # a missing one with a date that prints nothing.
 printf 'garbage 1\n' > "$T/uptime-bad"; mkdir -p "$T/nodate"; printf '#!/bin/sh\nexit 1\n' > "$T/nodate/date"; chmod +x "$T/nodate/date"

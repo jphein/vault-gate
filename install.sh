@@ -33,8 +33,35 @@ hook_cmd() { printf '%s\n' "${HOOK_TEMPLATE//@DIR@/$1}"; }
 HOOK_INSTALLED="$(hook_cmd '$HOME/.local/lib/vault-gate')"
 HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
 # the whole hook entry is {"type": "command", "command": <one of the two>, "timeout": HOOK_TIMEOUT}: a synchronous command
-# hook (no "async"), with a timeout (seconds) longer than the gate's unlock wait, so Claude Code never cuts it short
-HOOK_TIMEOUT=130000
+# hook (no "async"). Claude Code reads a command hook's "timeout" in SECONDS (130000 here before #38 was ~36 h: a hung
+# gate held the session that long). It has to outlast the longest wait the hook can legitimately hold a command, or
+# Claude Code cuts the gate short mid-unlock. That wait, every bounded step at its bound (tests/install.sh reads each
+# constant from the source and checks the sum against HOOK_WAIT_BOUND):
+#     12  the matcher: /usr/bin/timeout -k 2 10 in HOOK_TEMPLATE above
+#     16  vault-gate.sh: a cached token's status, STATUS_TIMEOUT 15 under timeout -k 1
+#      5  vault-gate.sh: clearing a stale token, token_clear's flock -w 5
+#     16  vault-gate.sh: the fresh status, STATUS_TIMEOUT again
+#     20  vault-gate.sh: the launch lock, flock -w 20
+#     12  vault-gate.sh: the desktop probes on a headless host, ssh ConnectTimeout=4 x DESKTOPS_CAP 3 (the default
+#         list is 2: katana, wakizashi)
+#      6  vault-gate.sh: opening the window there, ssh ConnectTimeout=6
+#    120  vault-gate.sh: the wait for the unlock, MAX_WAIT (by the clock). The window's 5 password attempts
+#         (vault-unlock.sh MAX_ATTEMPTS) run inside it and add nothing: the gate stops at the deadline, or at once on
+#         the window's "failed"
+#     14  vault-gate.sh: the last poll, past the deadline: keyring 1+1, status 1+1, a stale token's clear 5 + 2 x (1+1),
+#         the 1 s sleep. Each keyring/status call is bounded by the time left read as it starts (LEFT, at least 1), so
+#         a poll that starts earlier ends the call crossing the deadline within 1+1 of it and adds no more
+#         (tests/run.sh: a slow stale-token clear)
+#    221  in all; plus 79 s (36 %) for the steps with no bound of their own: the first keyring lookup and a pre-wait
+#         clear's keyring calls, loginctl, the ssh commands once connected, ask add. Each takes about a second when
+#         healthy; a hang there beyond the margin ends the hook at 300 s.
+# The overrides are CAPPED at those values, or the sum would not hold: vault-gate.sh's vg_caps holds
+# VAULT_GATE_MAX_WAIT (env, 0-9999) to MAX_WAIT_CAP 120 and VAULT_GATE_STATUS_TIMEOUT (env, 1-999) to
+# STATUS_TIMEOUT_CAP 15, and vg_desktops probes at most DESKTOPS_CAP 3 of REMOTE_DESKTOPS (config, any number), each
+# with one line saying so; lower values are kept (tests shorten them). The derivation above is at the caps
+# (tests/install.sh reads them from vault-gate.sh). Install says so too, below, for an override in its own environment.
+HOOK_WAIT_BOUND=221
+HOOK_TIMEOUT=300
 if [ "$MODE" = print ]; then
     case "${2:-}" in
         "") printf '%s\n' "$HOOK_INSTALLED" ;;
@@ -43,6 +70,10 @@ if [ "$MODE" = print ]; then
     esac
     exit 0
 fi
+case "${VAULT_GATE_MAX_WAIT:-}" in ""|[0-9]|[0-9][0-9]|1[01][0-9]|120) ;;
+    *) echo "NOTE  VAULT_GATE_MAX_WAIT=$VAULT_GATE_MAX_WAIT: the gate holds it to 120 s (the hook's ${HOOK_TIMEOUT} s timeout allows no more)" ;; esac
+case "${VAULT_GATE_STATUS_TIMEOUT:-}" in ""|[1-9]|1[0-5]) ;;
+    *) echo "NOTE  VAULT_GATE_STATUS_TIMEOUT=$VAULT_GATE_STATUS_TIMEOUT: the gate holds it to 15 s (the hook's ${HOOK_TIMEOUT} s timeout allows no more)" ;; esac
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 CLAUDE_SCRIPTS="$HOME/.claude/scripts"
@@ -670,7 +701,7 @@ PYEOF
                 elif [ "$t" = allowManagedHooksOnly ]; then wrong "$from sets allowManagedHooksOnly, and managed settings carry no good vault-gate hook: the gate never runs"
                 else wrong "$from ($scope settings) sets $t: Claude Code started there runs no hook but managed ones, so the gate never runs (a hook in managed settings would survive it)"; fi ;;
             other) wrong "hook in $from names $t, and is not the command install.sh writes (install.sh --print-hook)" ;;
-            entry) wrong "hook in $from has the command install.sh writes, but its entry is $t, not {\"type\": \"command\", \"timeout\": $HOOK_TIMEOUT} (a prompt or async hook, or a short timeout, does not block)" ;;
+            entry) wrong "hook in $from has the command install.sh writes, but its entry is $t, not {\"type\": \"command\", \"timeout\": $HOOK_TIMEOUT} (a prompt or async hook, or a short timeout, does not block; a long one, such as 130000 s, holds a hung gate for hours)" ;;
             installed|shared)
                 st="$(hook_state "$kind" "$m")"
                 form="the command install.sh writes"; [ "$kind" = installed ] || form="$form, shared-links form"

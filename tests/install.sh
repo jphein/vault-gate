@@ -4,6 +4,7 @@
 #   tests/install.sh
 set -uo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"; fails=0
+HT0="$(sed -n 's/^HOOK_TIMEOUT=\([0-9][0-9]*\)$/\1/p' "$R/install.sh")"   # the entry's timeout, as install writes it
 bad() { echo "FAIL: $*"; fails=$((fails+1)); }; ok() { echo "ok:   $*"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 REALHOME="$HOME"
@@ -360,7 +361,7 @@ check "--check: no hook at all is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT no ho
 newhome chkshared; synced; old_links; inenv install.sh
 # the shared settings.json carries the shared-links form of the hook, as install.sh --print-hook shared prints it
 bash "$T/repo/install.sh" --print-hook shared > "$T/shared.cmd"
-python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":130000}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"
+python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":'"$HT0"'}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"
 inenv_check
 check "--check: shared links awaiting the repoint are PENDING, not drift and not green" '[ $RC -eq 3 ] && grep -q "^PENDING shared links still point into the checkout: rollout pending" "$T/out" && ! grep -q "^DRIFT" "$T/out"'
 fleet; rm -rf "$T/hosts/familiar"; ln -s "$H" "$T/hosts/familiar"; flip; inenv_check
@@ -372,7 +373,7 @@ legacy() { newhome "$1"; synced; local U="$H/Projects/vault-gate" f; mkdir -p "$
   for f in $HELPERS; do ln -s "$U/$f" "$H/.claude/scripts/$f"; done
   ln -s "$U/bw-wrapper.sh" "$H/.claude/scripts/bw"; ln -s "$U/bw-wrapper.sh" "$LINK"; ln -s "$U/bw-wrapper.sh" "$H/.local/share/vault-gate/bin/bw"; }
 sharedhook() { bash "$T/repo/install.sh" --print-hook shared > "$T/shared.cmd"
-  python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":130000}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"; }
+  python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":'"$HT0"'}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/shared.cmd"; }
 # a synced ~/.claude: the hook is the shared settings.json's (its own repo), install leaves it to that
 legacy elsewhere; inenv install.sh; sharedhook
 check "links into ~/Projects/vault-gate are ours from any clone" '[ $RC -eq 0 ] && [ "$(readlink "$LINK")" = "$COPY" ] && [ "$(readlink "$H/.local/share/vault-gate/bin/bw")" = "$COPY" ]'
@@ -862,7 +863,7 @@ check "--check: a project's own vault-gate hook that is not the exact entry is d
 # managed settings: a copy of install.sh that reads them from a test folder (the shipped one reads /etc/claude-code only)
 sed "s|/etc/claude-code|$T/etc-cc|g" "$T/repo/install.sh" > "$T/repo/install-mt.sh"
 mcheck() { ( cd "$1" && env -u VAULT_GATE_SYNC_ROOTS_OK HOME="$H" XDG_RUNTIME_DIR="$T/run" PATH="$T/bin:/usr/bin:/bin" bash "$T/repo/install-mt.sh" --check > "$T/out" 2>&1 ); RC=$?; }
-mkdir -p "$T/etc-cc"; python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":130000}]}]}}, open(sys.argv[1],"w"))' "$T/etc-cc/managed-settings.json" <(bash "$T/repo/install.sh" --print-hook)
+mkdir -p "$T/etc-cc"; python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":'"$HT0"'}]}]}}, open(sys.argv[1],"w"))' "$T/etc-cc/managed-settings.json" <(bash "$T/repo/install.sh" --print-hook)
 clean r5pin; mkdir -p "$H/work/demo/.claude"; printf '{"disableAllHooks": true}' > "$H/work/demo/.claude/settings.local.json"; mcheck "$H/work/demo"
 check "--check: a hook in managed settings beats a project's disableAllHooks: ok, said so" '[ $RC -eq 0 ] && grep -q "^ok    $H/work/demo/.claude/settings.local.json (project) sets disableAllHooks, and the hook in managed settings runs regardless" "$T/out" && grep -q "^NOT COVERED  .*beaten by the managed hook" "$T/out"'
 python3 -I -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["disableAllHooks"]=True; json.dump(s,open(p,"w"))' "$T/etc-cc/managed-settings.json"; mcheck "$H"
@@ -1075,7 +1076,7 @@ newhome r7proj; mkdir -p "$T/r7proj/.claude"; printf '{"disableAllHooks":true}' 
 pushd "$T/r7proj" >/dev/null; hooked; popd >/dev/null
 check "install from a folder whose settings.local.json sets disableAllHooks: refused" '[ $RC -ne 0 ] && grep -q "DRIFT $T/r7proj/.claude/settings.local.json (project settings) sets disableAllHooks" "$T/out" && [ ! -e "$COPY" ]'
 newhome r7write; mkdir -p "$H/.claude"; bash "$T/repo/install.sh" --print-hook > "$T/r7.cmd"
-python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":130000}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/r7.cmd"; hooked
+python3 -I -c 'import json,sys; json.dump({"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":open(sys.argv[2]).read().rstrip("\n"),"timeout":'"$HT0"'}]}]}}, open(sys.argv[1],"w"))' "$H/.claude/settings.json" "$T/r7.cmd"; hooked
 check "install: the exact hook under a Write matcher in settings.json is refused (it would stay, and never run)" '[ $RC -ne 0 ] && grep -q "matcher .Write., not Bash" "$T/out" && [ ! -e "$COPY" ]'
 newhome r7old; mkdir -p "$H/.claude"; printf '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"bash $HOME/.claude/scripts/vault-gate.sh"}]}]}}' > "$H/.claude/settings.json"; hooked
 check "install: an older vault-gate hook under Bash in settings.json is the one it replaces: installed" '[ $RC -eq 0 ] && [ "$(grep -o vault-gate.sh "$H/.claude/settings.json" | wc -l)" -ge 1 ] && ! grep -q "scripts/vault-gate.sh\"" "$H/.claude/settings.json"'
@@ -1172,5 +1173,57 @@ for spelled in 'declare -n PATH=POSIXLY_CORRECT' 'declare -n ref=PATH' 'typeset 
 done
 newhome r9okarr; npm8; printf 'declare -a parts=(x "$PATH")\ndeclare -n ref=MY_SETTING\nlocal_x() { local -i n=1; }\n' > "$H/.bashrc"; hooked
 check "install: arrays, namerefs and integers on other names (one reading PATH) are not refused, and local bin is first" '[ $RC -eq 0 ] && [ "$(real_first)" = "$LINK" ]'
+
+
+# --- the hook timeout is seconds (vault-gate #38): Claude Code reads a command hook's "timeout" in seconds, so 130000
+# was ~36 h. It must cover the longest wait the hook can legitimately hold a command, derived here from the gate's
+# own constants (a change to any of them needs install.sh's derivation redone), and stay under an hour.
+num() { sed -n "$2" "$1" | head -1; }
+d_mk="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/python3.*|\1|p')"
+d_mt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/python3.*|\1|p')"
+d_st="$(num "$R/vault-gate.sh" 's/^STATUS_TIMEOUT_CAP=\([0-9][0-9]*\)$/\1/p')"
+d_cw="$(num "$R/vault-gate.sh" 's/^ *flock -w \([0-9][0-9]*\) 8 || exit 0$/\1/p')"
+d_lw="$(num "$R/vault-gate.sh" 's/^if ! flock -w \([0-9][0-9]*\) 9; then$/\1/p')"
+d_pc="$(num "$R/vault-gate.sh" 's/.*"\$SSH" -o BatchMode=yes -o ConnectTimeout=\([0-9][0-9]*\) "\$h".*/\1/p')"
+d_nd="$(num "$R/vault-gate.sh" 's/^DESKTOPS_CAP=\([0-9][0-9]*\)$/\1/p')"
+d_oc="$(num "$R/vault-gate.sh" 's/.*"\$SSH" -o BatchMode=yes -o ConnectTimeout=\([0-9][0-9]*\) "\$desk".*/\1/p')"
+d_mw="$(num "$R/vault-gate.sh" 's/^MAX_WAIT_CAP=\([0-9][0-9]*\)$/\1/p')"
+d_pi="$(num "$R/vault-gate.sh" 's/^POLL_INTERVAL=\([0-9][0-9]*\)$/\1/p')"
+check "the derivation reads every constant it rests on from the sources (matcher, status, both locks, ssh, desktops, wait, poll)" \
+  '[ -n "$d_mk" ] && [ -n "$d_mt" ] && [ -n "$d_st" ] && [ -n "$d_cw" ] && [ -n "$d_lw" ] && [ -n "$d_pc" ] && [ "${d_nd:-0}" -ge 1 ] && [ -n "$d_oc" ] && [ -n "$d_mw" ] && [ -n "$d_pi" ]'
+# matcher + cached-token status + stale-token clear (its lock) + fresh status + launch lock + desktop probes + window
+# open + the wait + the last poll past the deadline (with LEFT=1: keyring 1+1, status 1+1, clear lock + 2 x (1+1), sleep)
+bound=$(( d_mt + d_mk + (d_st + 1) + d_cw + (d_st + 1) + d_lw + d_nd * d_pc + d_oc + d_mw + (2 + 2 + d_cw + 4 + d_pi) ))
+check "install.sh states the same derived bound (HOOK_WAIT_BOUND=$bound)" 'grep -qx "HOOK_WAIT_BOUND=$bound" "$R/install.sh"'
+newhome r9ht; hooked
+ht="$(jq -r '[.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]? | select((.command // "") | contains("vault-gate")) | .timeout] | if length == 1 then .[0] else "n=\(length)" end' "$H/.claude/settings.json" 2>/dev/null)"
+check "the entry install writes has a timeout in seconds: at least the derived wait ($bound s) and under an hour" \
+  'case "$ht" in ""|*[!0-9]*) false ;; *) [ "$ht" -ge "$bound" ] && [ "$ht" -lt 3600 ] ;; esac'
+inenv_check
+check "--check accepts that entry" '[ $RC -eq 0 ] && grep -q "^ok    hook in " "$T/out"'
+setentry '{"timeout":130000}'; inenv_check
+check "--check: the old 130000 (read as ~36 h) is drift" '[ $RC -eq 1 ] && grep -q "^DRIFT hook in .*its entry is .*\"timeout\": 130000" "$T/out" && ! grep -q "^ok    hook in" "$T/out"'
+hooked
+check "...and install puts the entry back with the derived timeout" '[ $RC -eq 0 ] && [ "$(jq -r "[.. | objects | select((.command? // \"\") | tostring | contains(\"vault-gate\")) | .timeout] | .[0]" "$H/.claude/settings.json")" = "$ht" ]'
+check "the README names the timeout install writes" 'grep -q "timeout $ht, matcher \`Bash\`" "$R/README.md"'
+
+
+# --- the overrides are capped (vault-gate #38, Sen 20:3x): VAULT_GATE_MAX_WAIT (env, up to 9999), VAULT_GATE_STATUS_TIMEOUT
+# (env, up to 999) and REMOTE_DESKTOPS (config, any number of hosts) could each push the real wait past HOOK_TIMEOUT,
+# and the hook would be cut mid-window. vault-gate.sh holds each to the cap the derivation above uses, with one line.
+caps="$(sed -n '/^# >>> vg_caps/,/^# <<< vg_caps/p' "$R/vault-gate.sh")"
+desk="$(sed -n '/^# >>> vg_desktops/,/^# <<< vg_desktops/p' "$R/vault-gate.sh")"
+capped() { env -i PATH=/usr/bin:/bin MAX_WAIT="$1" STATUS_TIMEOUT="$2" REMOTE_DESKTOPS="$3" /bin/bash -c "$caps
+$desk
+"'echo "R:$MAX_WAIT $STATUS_TIMEOUT ${#DESKTOPS[@]} ${DESKTOPS[*]}"' 2>&1; }
+o="$(capped 9999 999 'a b c d e')"
+check "overrides above the caps: the wait is held to $d_mw s, the status calls to $d_st s, the probes to the first $d_nd desktops" \
+  '[ -n "$caps" ] && [ -n "$desk" ] && [ "$(printf "%s\n" "$o" | tail -n 1)" = "R:$d_mw $d_st $d_nd $(echo a b c d e | cut -d" " -f1-"${d_nd:-0}")" ]'
+check "...each saying so in one line" '[ "$(printf "%s\n" "$o" | grep -c "^VAULT: .*the hook.s timeout allows no more")" = 3 ]'
+o="$(capped 5 3 'x')"
+check "values under the caps are kept, silently (tests shorten them)" '[ "$o" = "R:5 3 1 x" ]'
+o="$(capped 120 15 '')"
+check "the defaults (120 s, 15 s, two desktops) are within the caps: no line" '[ "$o" = "R:120 15 2 katana wakizashi" ]'
+check "the bound with every cap still fits HOOK_TIMEOUT" '[ "$bound" -le "$(sed -n "s/^HOOK_TIMEOUT=\([0-9][0-9]*\)$/\1/p" "$R/install.sh")" ]'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
