@@ -752,6 +752,30 @@ for m in fd4-write fd4-stderr; do
     check "hook ($HSH): a matcher writing PASS to fd 4 ($m), exit 1, empty stdout: the gate runs" '[ -e "$T/gate.calls" ]'
   done
 done
+# xreview r2 on vault-gate #39: the capture is bounded inside the hook (Claude Code's hook timeout is assumed to fail
+# open). A matcher prints PASS, exits 1 and leaves a detached child asleep 60 s holding its stderr (wc's input) or its
+# stdout (tr's input): tr and wc are cut at their bound, the capture is not the PASS answer, and the gate runs, said so,
+# within the bound read from the hook (+2 s). Unbounded, each hook waits the child's 60 s, then skips the gate. When tr
+# was held, the failure line shows its cut (rc cut<status>): the marker, not tr's output buffering, is what keeps a cut
+# capture from reading PASS.
+c_tk="$(sed -n 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/tr .*|\1|p' <<<"$HOOKCMD")"
+c_tt="$(sed -n 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/tr .*|\1|p' <<<"$HOOKCMD")"
+c_wk="$(sed -n 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/wc .*|\1|p' <<<"$HOOKCMD")"
+c_wt="$(sed -n 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/wc .*|\1|p' <<<"$HOOKCMD")"
+cb=$(( ${c_tt:-0} + ${c_tk:-0} )); [ $(( ${c_wt:-0} + ${c_wk:-0} )) -gt "$cb" ] && cb=$(( c_wt + c_wk ))
+check "hook: tr and wc each run under an absolute timeout (bound read: $cb s)" '[ -n "$c_tk" ] && [ -n "$c_tt" ] && [ -n "$c_wk" ] && [ -n "$c_wt" ] && [ "$cb" -gt 0 ]'
+# holdm STREAM: the child gets /dev/null for STREAM and keeps the other (the matcher's own) open
+holdm() { printf 'import subprocess, sys\np = subprocess.Popen(["/usr/bin/sleep", "60"], stdin=subprocess.DEVNULL, %s=subprocess.DEVNULL, start_new_session=True)\nopen("%s", "w").write(str(p.pid))\nsys.stdout.write("PASS\\n"); sys.stdout.flush()\nsys.exit(1)\n' "$1" "$T/held.pid" > "$(L)/vault-gate-match.py"; }
+for held in stderr stdout; do
+  if [ "$held" = stderr ]; then holdm stdout; cutline="matcher failed (rc 1); fail closed"
+  else holdm stderr; cutline="matcher failed (rc cut1[23][47]); fail closed"; fi
+  for HSH in /bin/sh /bin/bash; do
+    rm -f "$T/held.pid"; s0="$(date +%s%N)"; hook "$LS"; el=$(( ($(date +%s%N) - s0) / 1000000 ))
+    hp="$(cat "$T/held.pid" 2>/dev/null)"; [ -n "$hp" ] && kill "$hp" 2>/dev/null
+    check "hook ($HSH): PASS, exit 1, a child left holding $held 60 s: the gate runs, the line names the cut, in $el ms (bound $cb s + 2)" \
+      '[ -n "$hp" ] && [ -e "$T/gate.calls" ] && grep -q -- "$cutline" "$T/hook.out" && [ "$el" -lt $(( (cb + 2) * 1000 )) ]'
+  done
+done
 unset HSH; cp "$T/matcher.real" "$(L)/vault-gate-match.py"
 mv "$(L)/vault-gate.sh" "$T/gate.off"; hook "$CLI"
 check "hook: the gate missing: blocked with exit 2, said so" '[ $RC -eq 2 ] && grep -q "BLOCKED: vault-gate: .*missing" "$T/hook.out"'
@@ -1022,9 +1046,27 @@ check "hook: a cat earlier on PATH that rewrites the input does not change the v
 # keyword, a builtin of both sh and bash, the hook's own g, an assignment, or an absolute path
 cat > "$T/audit.py" <<'PY'
 import re, shlex, sys
-OK = {"if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "for", "while", "until", "{", "}", "!",
-      "echo", "printf", "[", "return", "exit", "g"}
+# a reserved word is one only as unquoted text (xreview r2 on #39: `!''`, `{''` and `}''` run programs named !, { and
+# } looked up on PATH); a builtin or the hook's g is found by its name, quoted or not
+KW = {"if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "for", "while", "until", "{", "}", "!"}
+OK = {"echo", "printf", "[", "return", "exit", "g"}
 OPS = set(";|&()<>")
+Q = "\x01"   # put into a word wherever it had quoting, so the mark survives shlex's posix quote removal
+def mark(t):
+    """t with Q after each opening quote and after each backslash-escaped character outside quotes."""
+    out, q, i = [], None, 0
+    while i < len(t):
+        c = t[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "\\":
+            out.append(t[i:i + 2] + ("" if q else Q)); i += 2; continue
+        elif q == '"':
+            q = None if c == '"' else q
+        elif c in "'\"":
+            q = c; out.append(c + Q); i += 1; continue
+        out.append(c); i += 1
+    return "".join(out)
 def sub_end(t, j):
     """the index just past the ) closing the $( whose body starts at j. A $( ) starts its own quoting, also inside
     double quotes ("$( ... "$C" ... )"), so a nested one is scanned by a call of its own."""
@@ -1064,6 +1106,7 @@ def split_subs(t):
 def bare(t):
     t, bodies = split_subs(t)
     bad = [w for b in bodies for w in bare(b)]
+    t = mark(t)
     # a descriptor number glued to a redirection (2>&1, 4>&1) is part of it, as the shell reads it; shlex would split
     # it off as a word of its own. Only digits right after a blank or an operator and right before < or >; a brace is
     # not a boundary (`{2>/dev/null` runs a program named {2).
@@ -1074,6 +1117,7 @@ def bare(t):
     for tok in lx:
         if skip:
             skip = False; continue
+        name = tok.replace(Q, "")     # the word as the program it starts would see it; tok keeps the quote marks
         if tok and all(c in OPS for c in tok):
             if tok[0] in "<>" or tok in (">&", "<&", "&>"):
                 skip = True           # a redirection: its target is not a command
@@ -1081,15 +1125,15 @@ def bare(t):
                 pos, wrap = True, None
             continue
         if wrap == "env":             # env [-i] [-u NAME]... [NAME=value]... PROGRAM
-            if tok == "-u":
+            if name == "-u":
                 skip = True; continue
-            if tok.startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, re.S):
+            if name.startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", name, re.S):
                 continue
             pos, wrap = True, None
         elif wrap == "timeout":       # timeout [-k N] [-s SIG] DURATION PROGRAM
-            if tok in ("-k", "-s"):
+            if name in ("-k", "-s"):
                 skip = True; continue
-            if tok.startswith("-"):
+            if name.startswith("-"):
                 continue
             wrap = "timeout-dur"; continue
         elif wrap == "timeout-dur":
@@ -1097,17 +1141,19 @@ def bare(t):
         if not pos:
             continue
         if tok in ("then", "else", "elif", "do", "if", "while", "until", "!", "{", "}"):
-            continue
+            continue                  # unquoted only: a mark in tok makes it a program name
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, re.S):
-            continue
+            continue                  # an assignment's name is unquoted too
         pos = False
-        name = tok.rsplit("/", 1)[-1]
-        if name in ("env", "timeout"):
-            wrap = name
-        if not (tok.startswith("/") or tok in OK):
-            bad.append(tok)
+        if name.rsplit("/", 1)[-1] in ("env", "timeout"):
+            wrap = name.rsplit("/", 1)[-1]
+        if not (name.startswith("/") or name in OK or tok in KW):
+            bad.append(name)
     return bad
-b = bare(sys.argv[1])
+text = sys.argv[1]
+# a here-document's body is not shell text the scan above can read: any << (here-doc or here-string) is refused, and
+# so is the mark character itself
+b = (["<<"] if "<<" in text else []) + (["\\x01"] if Q in text else []) + bare(text)
 print(" ".join(b))
 sys.exit(1 if b else 0)
 PY
@@ -1119,6 +1165,17 @@ done
 # its negative control (xreview r1 on #39): a brace glued to the digits is a word, not a keyword: {2>/dev/null runs a
 # program named {2 looked up on PATH, so the audit names it
 check "...the audit rejects {2>/dev/null (a program named {2)" '[ "$(python3 -I "$T/audit.py" "{2>/dev/null")" = "{2" ]'
+# (xreview r2 on #39) a reserved word counts only unquoted: !'' {'' and }'' are programs named !, { and } on PATH. Each
+# control is run first under sh and bash with such a program first on PATH (it must start), then the audit must name it.
+mkdir -p "$T/kwbin"
+for w in '!' '{' '}'; do
+  printf '#!/bin/sh\necho ran >> "%s/kw.calls"\n' "$T" > "$T/kwbin/$w"; chmod 755 "$T/kwbin/$w"
+  ctl="$w''>/dev/null"; rm -f "$T/kw.calls"
+  for s in /bin/sh /bin/bash; do env -i PATH="$T/kwbin:/usr/bin:/bin" "$s" -c "$ctl" </dev/null >/dev/null 2>&1; done
+  check "...$ctl starts a program named $w under sh and bash, and the audit names it" \
+    '[ "$(grep -c "^ran$" "$T/kw.calls" 2>/dev/null)" = 2 ] && [ "$(python3 -I "$T/audit.py" "$ctl")" = "$w" ]'
+done
+check "...the audit refuses any here-document (<<) outright" '[ "$(python3 -I "$T/audit.py" "/usr/bin/cat <<E")" = "<<" ] && [ "$(python3 -I "$T/audit.py" "/usr/bin/cat <<<x")" = "<<" ]'
 
 # --- #37 (#36 r6 #3): install runs the settings verdict --check runs, before it writes anything ---------------------
 newhome r7dis; mkdir -p "$H/.claude"; printf '{"disableAllHooks":true}' > "$H/.claude/settings.json"; hooked
@@ -1234,6 +1291,10 @@ check "install: arrays, namerefs and integers on other names (one reading PATH) 
 num() { sed -n "$2" "$1" | head -1; }
 d_mk="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/python3.*|\1|p')"
 d_mt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/python3.*|\1|p')"
+d_tk="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/tr .*|\1|p')"
+d_tt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/tr .*|\1|p')"
+d_wk="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/wc .*|\1|p')"
+d_wt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/wc .*|\1|p')"
 d_st="$(num "$R/vault-gate.sh" 's/^STATUS_TIMEOUT_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_cw="$(num "$R/vault-gate.sh" 's/^ *flock -w \([0-9][0-9]*\) 8 || exit 0$/\1/p')"
 d_lw="$(num "$R/vault-gate.sh" 's/^if ! flock -w \([0-9][0-9]*\) 9; then$/\1/p')"
@@ -1242,11 +1303,15 @@ d_nd="$(num "$R/vault-gate.sh" 's/^DESKTOPS_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_oc="$(num "$R/vault-gate.sh" 's/.*"\$SSH" -o BatchMode=yes -o ConnectTimeout=\([0-9][0-9]*\) "\$desk".*/\1/p')"
 d_mw="$(num "$R/vault-gate.sh" 's/^MAX_WAIT_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_pi="$(num "$R/vault-gate.sh" 's/^POLL_INTERVAL=\([0-9][0-9]*\)$/\1/p')"
-check "the derivation reads every constant it rests on from the sources (matcher, status, both locks, ssh, desktops, wait, poll)" \
-  '[ -n "$d_mk" ] && [ -n "$d_mt" ] && [ -n "$d_st" ] && [ -n "$d_cw" ] && [ -n "$d_lw" ] && [ -n "$d_pc" ] && [ "${d_nd:-0}" -ge 1 ] && [ -n "$d_oc" ] && [ -n "$d_mw" ] && [ -n "$d_pi" ]'
-# matcher + cached-token status + stale-token clear (its lock) + fresh status + launch lock + desktop probes + window
-# open + the wait + the last poll past the deadline (with LEFT=1: keyring 1+1, status 1+1, clear lock + 2 x (1+1), sleep)
-bound=$(( d_mt + d_mk + (d_st + 1) + d_cw + (d_st + 1) + d_lw + d_nd * d_pc + d_oc + d_mw + (2 + 2 + d_cw + 4 + d_pi) ))
+check "the derivation reads every constant it rests on from the sources (matcher, tr, wc, status, both locks, ssh, desktops, wait, poll)" \
+  '[ -n "$d_mk" ] && [ -n "$d_mt" ] && [ -n "$d_tk" ] && [ -n "$d_tt" ] && [ -n "$d_wk" ] && [ -n "$d_wt" ] && [ -n "$d_st" ] && [ -n "$d_cw" ] && [ -n "$d_lw" ] && [ -n "$d_pc" ] && [ "${d_nd:-0}" -ge 1 ] && [ -n "$d_oc" ] && [ -n "$d_mw" ] && [ -n "$d_pi" ]'
+check "tr and wc are cut only after the matcher's own bound ($((d_mt + d_mk)) s): a slow matcher is never cut by them" \
+  '[ "$d_tt" -gt $((d_mt + d_mk)) ] && [ "$d_wt" -gt $((d_mt + d_mk)) ]'
+# the matcher's answer (matcher, tr and wc run at once: the longest) + cached-token status + stale-token clear (its lock)
+# + fresh status + launch lock + desktop probes + window open + the wait + the last poll past the deadline (with
+# LEFT=1: keyring 1+1, status 1+1, clear lock + 2 x (1+1), sleep)
+d_ans=$(( d_mt + d_mk )); for x in $(( d_tt + d_tk )) $(( d_wt + d_wk )); do [ "$x" -gt "$d_ans" ] && d_ans=$x; done
+bound=$(( d_ans + (d_st + 1) + d_cw + (d_st + 1) + d_lw + d_nd * d_pc + d_oc + d_mw + (2 + 2 + d_cw + 4 + d_pi) ))
 check "install.sh states the same derived bound (HOOK_WAIT_BOUND=$bound)" 'grep -qx "HOOK_WAIT_BOUND=$bound" "$R/install.sh"'
 newhome r9ht; hooked
 ht="$(jq -r '[.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]? | select((.command // "") | contains("vault-gate")) | .timeout] | if length == 1 then .[0] else "n=\(length)" end' "$H/.claude/settings.json" 2>/dev/null)"
