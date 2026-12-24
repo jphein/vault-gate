@@ -18,6 +18,35 @@ set -u
 DATA="${VAULT_CLI_DATA:-${BITWARDENCLI_APPDATA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/Bitwarden CLI}/data.json}"
 OUT="${CHECKS_DIR:-$HOME/.local/state/checks}"
 RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+# >>> vg_config (the same text in every script that reads the config; tests/install.sh compares them)
+# vg_config FILE: KEY=value lines read as data. Nothing in the file is run or expanded; other lines and keys are
+# ignored; a desktop that is not a plain host name is dropped (it becomes an ssh argument).
+vg_config() {
+    local line key val word hosts owner mode
+    [ -f "$1" ] && [ -r "$1" ] || return 0
+    # it decides what the gate does: used only when it is root's or this user's and nobody else can write it
+    read -r owner mode < <(stat -L -c '%u %a' -- "$1") && { [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ]; } \
+        && (( (8#$mode & 8#022) == 0 )) || { echo "vault-gate: $1 ignored: not yours, or writable by others" >&2; return 0; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(STORAGE|LANE_HOST|REMOTE_DESKTOPS|REMOTE_DESKTOP|VAULT_EMAIL|VAULT_SERVER)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}" val="${BASH_REMATCH[3]}"
+        if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] || [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        else
+            val="${val%%[[:space:]]#*}"
+            val="${val%"${val##*[![:space:]]}"}"
+        fi
+        if [[ "$key" == REMOTE_DESKTOP* ]]; then
+            hosts=""
+            while IFS= read -r -d ' ' word; do
+                [[ ! "$word" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*$ ]] || hosts+="${hosts:+ }$word"
+            done <<<"$val "
+            val="$hosts"
+        fi
+        printf -v "$key" '%s' "$val"
+    done < "$1"
+}
+# <<< vg_config
 here=$(cd "$(dirname "$0")" && pwd)
 "$here/cli-lock.sh" check >/dev/null 2>&1; lk=$?
 [ "$lk" = 2 ] && exit 0
@@ -43,8 +72,7 @@ exec 9>&-
 vault=""
 if [ "$state" = in ]; then
   STORAGE=keyring
-  # shellcheck source=/dev/null
-  [ -f "$HOME/.config/vault-gate/config" ] && . "$HOME/.config/vault-gate/config"
+  vg_config "$HOME/.config/vault-gate/config"
   tok=""
   if [ "$STORAGE" = keyring ] && command -v secret-tool >/dev/null 2>&1; then
     tok=$(timeout 5 secret-tool lookup service vault-gate account bw-session 2>/dev/null </dev/null || true)

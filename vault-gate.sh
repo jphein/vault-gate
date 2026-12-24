@@ -1,4 +1,18 @@
-#!/bin/bash
+#!/bin/bash -p
+# >>> clean_start (the same text in bw-wrapper.sh, vault-gate.sh, vault-unlock.sh, vault-unlock-inline.sh and
+# vault-login.sh; tests/install.sh compares them)
+# Started as bash -p (the #! line, or the hook), this bash read no BASH_ENV or ENV file and took no shell option or
+# function from the environment. bash -p still hands those on to whatever it starts (an unlock window's bash, where the
+# master password is typed), so when any is there this script starts over without them.
+__vg_drop=()
+if [ -r "/proc/$$/environ" ]; then
+    while IFS= read -r -d '' __vg_e; do
+        case "${__vg_e%%=*}" in BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_XTRACEFD|PS4|BASH_FUNC_*) __vg_drop+=(-u "${__vg_e%%=*}") ;; esac
+    done < "/proc/$$/environ"
+fi
+if [ "${#__vg_drop[@]}" -gt 0 ]; then exec /usr/bin/env "${__vg_drop[@]}" /bin/bash -p "$0" "$@"; fi
+unset __vg_drop __vg_e
+# <<< clean_start
 # vault-gate.sh — Claude Code PreToolUse hook for vault access
 # Ensures Vaultwarden is unlocked before any bw command runs.
 # If locked, opens Ghostty for interactive unlock, waits for token.
@@ -17,7 +31,10 @@ esac
 readonly VG_DRY_RUN
 
 BW="${VAULT_GATE_BW:-$HOME/.npm-global/bin/bw}"   # VAULT_GATE_BW: a stub for tests
-UNLOCK_SCRIPT="$HOME/.claude/scripts/vault-unlock.sh"
+# the installed copy (install.sh) uses the copies beside it, however it was reached; run from a checkout, as before
+SCRIPTS="$HOME/.claude/scripts"
+[ "$(dirname -- "$(readlink -f -- "$0")")" != "$HOME/.local/lib/vault-gate" ] || SCRIPTS="$HOME/.local/lib/vault-gate"
+UNLOCK_SCRIPT="$SCRIPTS/vault-unlock.sh"
 POLL_INTERVAL=1
 MAX_WAIT="${VAULT_GATE_MAX_WAIT:-120}"  # seconds (tests shorten it)
 # Decimal seconds only, read as base 10 (08 is 8). Anything else (1x, an expression) would be evaluated by shell
@@ -54,8 +71,31 @@ export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user
 # User-private tmpfs (mode 700, cleaned on logout, not written to disk)
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 umask 077   # every state file here (lock, card, log, token fallback) is private
-if [ "$(stat -c %u "$RUNTIME_DIR" 2>/dev/null)" != "$(id -u)" ] || [ "$(stat -c %a "$RUNTIME_DIR" 2>/dev/null)" != 700 ]; then
-    echo "BLOCKED: $RUNTIME_DIR is not a private (0700, mine) runtime dir; refusing to keep vault state there." >&2
+# >>> runtime_safe (the same text in vault-unlock.sh, vault-login.sh and vault-gate.sh; tests/install.sh compares them)
+# runtime_safe DIR: DIR is absolute, every component from / down to it is a real directory (no link, no . or ..), owned
+# by root or this user and writable by neither group nor world, and DIR itself is this user's with mode 0700. Checked
+# before anything is written there: whoever can write an ancestor could swap the directory between check and write.
+runtime_safe() {
+    local p=/ rest owner mode me part
+    me="$(id -u)"
+    case "$1" in /*) rest="$1" ;; *) return 1 ;; esac
+    while :; do
+        [ ! -L "$p" ] && [ -d "$p" ] || return 1
+        read -r owner mode < <(stat -c '%u %a' -- "$p" 2>/dev/null) || return 1
+        { [ "$owner" = 0 ] || [ "$owner" = "$me" ]; } && (( (8#$mode & 8#022) == 0 )) || return 1
+        while [ "${rest#/}" != "$rest" ]; do rest="${rest#/}"; done
+        [ -n "$rest" ] || break
+        part="${rest%%/*}"
+        case "$part" in .|..) return 1 ;; esac
+        p="${p%/}/$part"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+    done
+    [ "$owner" = "$me" ] && [ "$mode" = 700 ]
+}
+# <<< runtime_safe
+# the dir and every directory above it, before any state is written there
+if ! runtime_safe "$RUNTIME_DIR"; then
+    echo "BLOCKED: $RUNTIME_DIR is not a private (0700, mine) runtime dir on a safe path (no link, no ancestor others can write); refusing to keep vault state there." >&2
     exit 2
 fi
 STATUS_FILE="$RUNTIME_DIR/bw-unlock-status"
@@ -72,8 +112,36 @@ LOG="$RUNTIME_DIR/vault-gate.log"
 # STORAGE=file             — plaintext in $XDG_RUNTIME_DIR (mode 700 dir)
 CONFIG_FILE="$HOME/.config/vault-gate/config"
 STORAGE="keyring"
-# shellcheck source=/dev/null
-[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+# >>> vg_config (the same text in every script that reads the config; tests/install.sh compares them)
+# vg_config FILE: KEY=value lines read as data. Nothing in the file is run or expanded; other lines and keys are
+# ignored; a desktop that is not a plain host name is dropped (it becomes an ssh argument).
+vg_config() {
+    local line key val word hosts owner mode
+    [ -f "$1" ] && [ -r "$1" ] || return 0
+    # it decides what the gate does: used only when it is root's or this user's and nobody else can write it
+    read -r owner mode < <(stat -L -c '%u %a' -- "$1") && { [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ]; } \
+        && (( (8#$mode & 8#022) == 0 )) || { echo "vault-gate: $1 ignored: not yours, or writable by others" >&2; return 0; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(STORAGE|LANE_HOST|REMOTE_DESKTOPS|REMOTE_DESKTOP|VAULT_EMAIL|VAULT_SERVER)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}" val="${BASH_REMATCH[3]}"
+        if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] || [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        else
+            val="${val%%[[:space:]]#*}"
+            val="${val%"${val##*[![:space:]]}"}"
+        fi
+        if [[ "$key" == REMOTE_DESKTOP* ]]; then
+            hosts=""
+            while IFS= read -r -d ' ' word; do
+                [[ ! "$word" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*$ ]] || hosts+="${hosts:+ }$word"
+            done <<<"$val "
+            val="$hosts"
+        fi
+        printf -v "$key" '%s' "$val"
+    done < "$1"
+}
+# <<< vg_config
+vg_config "$CONFIG_FILE"
 
 # Lane hosts never unlock the vault (Sen 2026-11-17): a secret reaches a lane host only as a 0600 file the lead places.
 # A host with no vault CLI, or whose own (unsynced) config says LANE_HOST=1, refuses at once: no window, no card.
@@ -181,7 +249,7 @@ if [ "$STATUS" = "unauthenticated" ]; then
     # Logged out (a server-side logout, a changed master password, a revoked session): the same window as an unlock,
     # running vault-login.sh instead (the login asks for the master password and 2FA; JP's hands, never an agent).
     # Before 2026-11-27 this printed a copy-paste line and exited 2; the window path below is the fix (Sen, JP at katana).
-    LOGIN_SCRIPT="${VAULT_GATE_LOGIN_SCRIPT:-$HOME/.claude/scripts/vault-login.sh}"
+    LOGIN_SCRIPT="${VAULT_GATE_LOGIN_SCRIPT:-$SCRIPTS/vault-login.sh}"
     [ -f "$LOGIN_SCRIPT" ] || LOGIN_SCRIPT="$(cd "$(dirname "$0")" && pwd)/vault-login.sh"
     if [ ! -f "$LOGIN_SCRIPT" ]; then
         echo "BLOCKED: Vault not logged in and no vault-login.sh is installed (run vault-gate's install.sh)." >&2
@@ -261,7 +329,7 @@ else
         if command -v tmux >/dev/null 2>&1; then
             remote_cmd="ssh -t $(hostname) tmux attach -t vault-unlock"
         else
-            remote_cmd="ssh -t $(printf %q "$(hostname)") bash $(printf %q "$HOME/.claude/scripts/vault-unlock-inline.sh")"
+            remote_cmd="ssh -t $(printf %q "$(hostname)") /bin/bash -p $(printf %q "$SCRIPTS/vault-unlock-inline.sh")"
         fi
         open_cmd="systemd-run --user --collect --quiet /usr/bin/ghostty --title='Vault Unlock ($(hostname))' -e $remote_cmd"
         if [ -n "$VG_DRY_RUN" ]; then
@@ -271,7 +339,7 @@ else
         fi
         if command -v tmux >/dev/null 2>&1; then
             tmux kill-session -t vault-unlock 2>/dev/null || true
-            tmux new-session -d -s vault-unlock "bash '$UNLOCK_SCRIPT'"
+            tmux new-session -d -s vault-unlock "/bin/bash -p '$UNLOCK_SCRIPT'"
         fi
         if ! "$SSH" -o BatchMode=yes -o ConnectTimeout=6 "$desk" "$open_cmd" >/dev/null 2>&1; then
             rm -rf "$LOCK"
@@ -319,9 +387,9 @@ else
         [ -d "$LOCK" ] && rm -rf "$LOCK"   # under the flock, and the freshness check above passed: stale
         mkdir "$LOCK" 2>/dev/null && printf '%s' "this desktop" > "$LOCK/desk" && printf 'local' > "$LOCK/card"
         if [ -x /usr/bin/ghostty ]; then
-            /usr/bin/ghostty --title="Vault Unlock" -e bash "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
+            /usr/bin/ghostty --title="Vault Unlock" -e /bin/bash -p "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
         elif command -v gnome-terminal >/dev/null 2>&1; then
-            gnome-terminal -- bash "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
+            gnome-terminal -- /bin/bash -p "$UNLOCK_SCRIPT" >/dev/null 2>&1 &
         else
             echo "BLOCKED: No terminal (ghostty/gnome-terminal) found." >&2
             exit 2

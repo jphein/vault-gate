@@ -14,7 +14,8 @@ A Claude Code hook that auto-unlocks your Vaultwarden vault when a `bw` command 
 - **Don't redirect `bw unlock --raw > file`.** Swallows the password prompt. Use `bw unlock` with `tee` to capture output while keeping the PTY. Mechanism: none yet (2026-12-10).
 - **Idempotency matters.** `install.sh` and `uninstall.sh` must be safe to re-run.
 - **Hooks can't mutate the next process's env.** PreToolUse hooks gate (exit 0 / 2) but cannot inject `BW_SESSION` into the subsequent `bw` call. That's why `bw-wrapper.sh` exists: a `~/.local/bin/bw` PATH shim that reads the cached token and exports `BW_SESSION` before exec'ing the real bw. Don't try to "fix" this by writing exports into `.bashrc` — Claude Code's Bash tool runs non-interactive non-login shells and won't source it.
-- **Don't clobber a non-symlink `~/.local/bin/bw`.** If a user has their own `bw` shim there, leave it; print a warning. The check is `[ -L "$target" ] && [ "$(readlink "$target")" = "$src" ]`.
+- **Don't clobber a non-symlink `~/.local/bin/bw`.** If a user has their own `bw` shim there, leave it; print a warning. The check is `[ -L "$target" ] && [ "$(readlink "$target")" = "$installed" ]`.
+- **The wrapper is installed as a copy** (`~/.local/lib/vault-gate/bw`, row 9f3cb285), verified against the installing commit, never linked into the checkout: the checkout is in a synced tree. A change to `bw-wrapper.sh` takes effect only after `install.sh`. Test: `tests/install.sh`.
 
 ## Testing
 
@@ -67,7 +68,7 @@ tail "$XDG_RUNTIME_DIR/vault-gate.log"  # verify hook fired
   - **warn** when the entry is not locked, or the lock was busy past 30 s.
 
   It reads key names and the presence of the active account id, never a value. A host without the CLI writes no line.
-- Deploy order on a vault host: `cli-lock.sh install`, then link and enable the timer. Never during a re-login.
+- Deploy order on a vault host: `cli-lock.sh install`, then `install.sh` (it installs the checked copies and the units; nothing runs from the checkout), then `systemctl --user enable --now vault-cli-state.timer`. Never during a re-login.
 
 ## Don't
 
