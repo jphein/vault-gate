@@ -17,7 +17,10 @@ esac
 
 # hook_cmd DIR: the PreToolUse-Bash hook, one line of POSIX sh, finding the matcher and the gate in DIR (text, expanded
 # when the hook runs). The matcher answers TRIP + exit 0 or PASS + exit 1; only PASS + 1 lets the command through
-# without the gate. Anything else (matcher missing or unreadable, no python3 or jq, a crash, a timeout, input jq
+# without the gate, read byte for byte: stdout exactly "PASS\n" (NULs mapped to \001 by tr, so none is dropped; a
+# trailing x keeps $( ) from eating newlines) and nothing on stderr (its bytes counted by wc). The exit code and that
+# count ride in the same capture (" <rc> <count>x"), as POSIX sh has no pipefail (xreview r1 on claude-config #417:
+# a bare $( ) let "PASS\n\n", "PASS<NUL>" or PASS plus stderr through). Anything else (matcher missing or unreadable, no python3 or jq, a crash, a timeout, input jq
 # cannot read) runs the gate: it decides. A gate that is missing, or fails with anything but 0 or 2, blocks (exit 2).
 # Every program it starts is named by absolute path, never looked up on PATH: cat (its input), jq, and the matcher under
 # env -i with an absolute timeout and python3 -I. Every other command word is a shell keyword or a builtin of both sh
@@ -26,7 +29,7 @@ esac
 # Not covered here: the shell Claude Code runs this line in reads its own environment first (install.sh --check
 # refuses a BASH_ENV, ENV, SHELLOPTS, BASHOPTS or exported function in the environment it runs in).
 HOOK_TEMPLATE="$(cat <<'HOOK'
-I="$(/usr/bin/cat)"; L="@DIR@"; g() { if [ ! -f "$L/vault-gate.sh" ]; then echo "BLOCKED: vault-gate: $L/vault-gate.sh is missing; refusing a command that may run bw (fail closed)." >&2; return 2; fi; /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS /bin/bash -p "$L/vault-gate.sh" </dev/null; s=$?; if [ "$s" -ne 0 ] && [ "$s" -ne 2 ]; then echo "BLOCKED: vault-gate.sh failed (rc $s); refusing a command that may run bw (fail closed)." >&2; return 2; fi; return "$s"; }; if C="$(printf '%s' "$I" | /usr/bin/jq -r '.tool_input.command // ""')"; then V="$(printf '%s' "$C" | /usr/bin/env -i /usr/bin/timeout -k 2 10 /usr/bin/python3 -I "$L/vault-gate-match.py")"; r=$?; else V=""; r=99; fi; if [ "$r" -eq 1 ] && [ "$V" = PASS ]; then exit 0; fi; if [ "$r" -ne 0 ] || [ "$V" != TRIP ]; then echo "vault-gate: the matcher failed (rc $r); fail closed: the gate decides" >&2; fi; g
+I="$(/usr/bin/cat)"; L="@DIR@"; g() { if [ ! -f "$L/vault-gate.sh" ]; then echo "BLOCKED: vault-gate: $L/vault-gate.sh is missing; refusing a command that may run bw (fail closed)." >&2; return 2; fi; /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS /bin/bash -p "$L/vault-gate.sh" </dev/null; s=$?; if [ "$s" -ne 0 ] && [ "$s" -ne 2 ]; then echo "BLOCKED: vault-gate.sh failed (rc $s); refusing a command that may run bw (fail closed)." >&2; return 2; fi; return "$s"; }; N="$(printf '\nx')"; N="${N%x}"; if C="$(printf '%s' "$I" | /usr/bin/jq -r '.tool_input.command // ""')"; then A="$( { E="$( { { printf '%s' "$C" | /usr/bin/env -i /usr/bin/timeout -k 2 10 /usr/bin/python3 -I "$L/vault-gate-match.py"; printf ' %s' "$?"; } | /usr/bin/tr '\000' '\001' >&4; } 2>&1 | /usr/bin/wc -c)"; printf ' %s' "$E"; } 4>&1; printf x)"; t="${A% *}"; r="${t##* }"; else A=""; r=99; fi; if [ "$A" = "PASS$N 1 0x" ]; then exit 0; fi; if [ "$A" != "TRIP$N 0 0x" ]; then echo "vault-gate: the matcher failed (rc $r); fail closed: the gate decides" >&2; fi; g
 HOOK
 )"
 hook_cmd() { printf '%s\n' "${HOOK_TEMPLATE//@DIR@/$1}"; }

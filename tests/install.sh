@@ -690,7 +690,7 @@ HOOKCMD="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["h
 printf '#!/bin/sh\necho ran >> "%s/gate.calls"\nexit "${GATE_RC:-0}"\n' "$T" > "$(L)/vault-gate.sh"
 # a python3, jq, timeout and env earlier on PATH that always answer PASS: the hook names each by absolute path
 mkdir -p "$T/evilpy"; for c in python3 jq timeout env; do printf '#!/bin/sh\necho PASS\nexit 1\n' > "$T/evilpy/$c"; chmod 755 "$T/evilpy/$c"; done
-hook() { rm -f "$T/gate.calls"; printf '%s' "$1" | env -i HOME="$H" PATH="${2:-$T/bin:/usr/bin:/bin}" GATE_RC="${GATE_RC:-0}" /bin/sh -c "$HOOKCMD" > "$T/hook.out" 2>&1; RC=$?; }
+hook() { rm -f "$T/gate.calls"; printf '%s' "$1" | env -i HOME="$H" PATH="${2:-$T/bin:/usr/bin:/bin}" GATE_RC="${GATE_RC:-0}" "${HSH:-/bin/sh}" -c "$HOOKCMD" > "$T/hook.out" 2>&1; RC=$?; }
 LS='{"tool_input":{"command":"ls -la"}}'; CLI='{"tool_input":{"command":"bw status"}}'
 hook "$LS"
 check "hook: no match: exit 0, the gate not run" '[ $RC -eq 0 ] && [ ! -e "$T/gate.calls" ]'
@@ -709,6 +709,38 @@ GATE_RC=1 hook "$CLI"
 check "hook: a gate that fails (rc 1) blocks with exit 2" '[ $RC -eq 2 ] && grep -q "BLOCKED" "$T/hook.out"'
 GATE_RC=2 hook "$CLI"
 check "hook: a gate that blocks still blocks (exit 2)" '[ $RC -eq 2 ]'
+# xreview r1 on claude-config #417: the matcher's answer is read byte for byte. Only rc 1 with stdout exactly "PASS\n"
+# and nothing on stderr skips the gate; a PASS with an extra or a missing newline, a NUL, text on stderr, or the wrong
+# exit code goes to the gate and says so (a $( ) capture drops trailing newlines and NULs and never sees stderr).
+# Under sh and bash; the matcher is replaced by stubs printing fixed bytes (each line: stdout|stderr|exit|label).
+cp "$(L)/vault-gate-match.py" "$T/matcher.real"
+stubm() { printf 'import sys\nsys.stdout.buffer.write(%s)\nsys.stdout.flush()\nsys.stderr.buffer.write(%s)\nsys.exit(%s)\n' "$1" "$2" "$3" > "$(L)/vault-gate-match.py"; }
+while IFS='|' read -r so se ex lbl; do
+  stubm "$so" "$se" "$ex"
+  for HSH in /bin/sh /bin/bash; do
+    hook "$LS"
+    check "hook ($HSH): a matcher answering $lbl: the gate runs, said so" '[ -e "$T/gate.calls" ] && grep -q "matcher failed" "$T/hook.out"'
+  done
+done <<'CASES'
+b'PASS\n\n'|b''|1|PASS and two newlines (rc 1)
+b'PASS'|b''|1|PASS with no newline (rc 1)
+b'PASS\x00\n'|b''|1|PASS, a NUL, a newline (rc 1)
+b'PASS\n\x00'|b''|1|PASS, a newline, a NUL (rc 1)
+b'PASS\n'|b'note\n'|1|PASS plus a line on stderr (rc 1)
+b'PASS\n'|b''|0|PASS with exit 0
+b' PASS\n'|b''|1|PASS after a space (rc 1)
+CASES
+stubm "b'PASS\\n'" "b''" 1
+for HSH in /bin/sh /bin/bash; do
+  hook "$CLI"
+  check "hook ($HSH): exactly PASS + newline, rc 1, empty stderr: the gate not run, exit 0" '[ $RC -eq 0 ] && [ ! -e "$T/gate.calls" ] && [ ! -s "$T/hook.out" ]'
+done
+stubm "b'TRIP\\n'" "b''" 0
+for HSH in /bin/sh /bin/bash; do
+  hook "$LS"
+  check "hook ($HSH): exactly TRIP + newline, rc 0: the gate runs, no failure line" '[ -e "$T/gate.calls" ] && ! grep -q "matcher failed" "$T/hook.out"'
+done
+unset HSH; cp "$T/matcher.real" "$(L)/vault-gate-match.py"
 mv "$(L)/vault-gate.sh" "$T/gate.off"; hook "$CLI"
 check "hook: the gate missing: blocked with exit 2, said so" '[ $RC -eq 2 ] && grep -q "BLOCKED: vault-gate: .*missing" "$T/hook.out"'
 
@@ -981,31 +1013,33 @@ import re, shlex, sys
 OK = {"if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "for", "while", "until", "{", "}", "!",
       "echo", "printf", "[", "return", "exit", "g"}
 OPS = set(";|&()<>")
+def sub_end(t, j):
+    """the index just past the ) closing the $( whose body starts at j. A $( ) starts its own quoting, also inside
+    double quotes ("$( ... "$C" ... )"), so a nested one is scanned by a call of its own."""
+    iq = None
+    while j < len(t):
+        d = t[j]
+        if iq == "'":
+            iq = None if d == "'" else iq
+        elif d == "\\":
+            j += 1
+        elif t.startswith("$(", j):
+            j = sub_end(t, j + 2); continue
+        elif iq == '"':
+            iq = None if d == '"' else iq
+        elif d in "'\"":
+            iq = d
+        elif d == ")":
+            return j + 1
+        j += 1
+    return j
 def split_subs(t):
     """t with each $( ) replaced by a placeholder word, and the bodies; quote-aware."""
     out, bodies, i, q = [], [], 0, None
     while i < len(t):
         c = t[i]
         if q != "'" and t.startswith("$(", i):
-            depth, j, iq = 1, i + 2, None
-            while j < len(t) and depth:
-                d = t[j]
-                if iq == "'":
-                    iq = None if d == "'" else iq
-                elif d == "\\":
-                    j += 1
-                elif iq == '"':
-                    if d == '"':
-                        iq = None
-                    elif t.startswith("$(", j):
-                        depth += 1; j += 1
-                elif d in "'\"":
-                    iq = d
-                elif t.startswith("$(", j):
-                    depth += 1; j += 1
-                elif d == ")":
-                    depth -= 1
-                j += 1
+            j = sub_end(t, i + 2)
             bodies.append(t[i + 2:j - 1]); out.append("SUBST"); i = j; continue
         if q is None and c in "'\"":
             q = c
@@ -1018,6 +1052,9 @@ def split_subs(t):
 def bare(t):
     t, bodies = split_subs(t)
     bad = [w for b in bodies for w in bare(b)]
+    # a descriptor number glued to a redirection (2>&1, 4>&1) is part of it, as the shell reads it; shlex would split
+    # it off as a word of its own. Only digits right after a blank or an operator and right before < or >.
+    t = re.sub(r"(?:(?<=^)|(?<=[\s;|&(){}]))[0-9]+(?=[<>])", "", t)
     lx = shlex.shlex(t, posix=True, punctuation_chars=";|&()<>")
     lx.whitespace_split = True
     pos, skip, wrap = True, False, None
@@ -1063,7 +1100,7 @@ sys.exit(1 if b else 0)
 PY
 check "hook: no bare program name at any command position (only keywords, sh/bash builtins, g, assignments, absolute paths)" 'python3 -I "$T/audit.py" "$HOOKCMD" >/dev/null'
 # its positive control: each absolute program of the hook, made bare, is named
-for p in /usr/bin/cat /usr/bin/jq /usr/bin/env /usr/bin/timeout /usr/bin/python3 /bin/bash; do
+for p in /usr/bin/cat /usr/bin/jq /usr/bin/env /usr/bin/timeout /usr/bin/python3 /usr/bin/tr /usr/bin/wc /bin/bash; do
   check "...the audit names ${p##*/} when the hook names it bare" '[ "$(python3 -I "$T/audit.py" "${HOOKCMD//$p/${p##*/}}" | tr " " "\n" | sort -u)" = "${p##*/}" ]'
 done
 
