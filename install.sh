@@ -42,17 +42,23 @@ HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
 #      5  vault-gate.sh: clearing a stale token, token_clear's flock -w 5
 #     16  vault-gate.sh: the fresh status, STATUS_TIMEOUT again
 #     20  vault-gate.sh: the launch lock, flock -w 20
-#      8  vault-gate.sh: the desktop probes on a headless host, ssh ConnectTimeout=4 x 2 (katana, wakizashi)
+#     12  vault-gate.sh: the desktop probes on a headless host, ssh ConnectTimeout=4 x DESKTOPS_CAP 3 (the default
+#         list is 2: katana, wakizashi)
 #      6  vault-gate.sh: opening the window there, ssh ConnectTimeout=6
 #    120  vault-gate.sh: the wait for the unlock, MAX_WAIT (by the clock). The window's 5 password attempts
 #         (vault-unlock.sh MAX_ATTEMPTS) run inside it and add nothing: the gate stops at the deadline, or at once on
 #         the window's "failed"
 #     14  vault-gate.sh: the last poll, started 1 s before the deadline (LEFT=1): keyring 1+1, status 1+1, a stale
 #         token's clear 5 + 2 x (1+1), the 1 s sleep
-#    217  in all; plus 83 s (38 %) for the steps with no bound of their own: the first keyring lookup and a pre-wait
+#    221  in all; plus 79 s (36 %) for the steps with no bound of their own: the first keyring lookup and a pre-wait
 #         clear's keyring calls, loginctl, the ssh commands once connected, ask add. Each takes about a second when
 #         healthy; a hang there beyond the margin ends the hook at 300 s.
-HOOK_WAIT_BOUND=217
+# The overrides are CAPPED at those values, or the sum would not hold: vault-gate.sh's vg_caps holds
+# VAULT_GATE_MAX_WAIT (env, 0-9999) to MAX_WAIT_CAP 120 and VAULT_GATE_STATUS_TIMEOUT (env, 1-999) to
+# STATUS_TIMEOUT_CAP 15, and vg_desktops probes at most DESKTOPS_CAP 3 of REMOTE_DESKTOPS (config, any number), each
+# with one line saying so; lower values are kept (tests shorten them). The derivation above is at the caps
+# (tests/install.sh reads them from vault-gate.sh). Install says so too, below, for an override in its own environment.
+HOOK_WAIT_BOUND=221
 HOOK_TIMEOUT=300
 if [ "$MODE" = print ]; then
     case "${2:-}" in
@@ -62,6 +68,10 @@ if [ "$MODE" = print ]; then
     esac
     exit 0
 fi
+case "${VAULT_GATE_MAX_WAIT:-}" in ""|[0-9]|[0-9][0-9]|1[01][0-9]|120) ;;
+    *) echo "NOTE  VAULT_GATE_MAX_WAIT=$VAULT_GATE_MAX_WAIT: the gate holds it to 120 s (the hook's ${HOOK_TIMEOUT} s timeout allows no more)" ;; esac
+case "${VAULT_GATE_STATUS_TIMEOUT:-}" in ""|[1-9]|1[0-5]) ;;
+    *) echo "NOTE  VAULT_GATE_STATUS_TIMEOUT=$VAULT_GATE_STATUS_TIMEOUT: the gate holds it to 15 s (the hook's ${HOOK_TIMEOUT} s timeout allows no more)" ;; esac
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 CLAUDE_SCRIPTS="$HOME/.claude/scripts"

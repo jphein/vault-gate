@@ -50,6 +50,14 @@ case "$STATUS_TIMEOUT" in
     [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
     *) STATUS_TIMEOUT=15 ;;
 esac
+# >>> vg_caps: install.sh's HOOK_TIMEOUT (300 s) is derived from these caps (HOOK_WAIT_BOUND); an override above one
+# would let Claude Code cut the hook mid-window, so it is held to the cap, with one line (tests/install.sh runs this)
+MAX_WAIT_CAP=120
+STATUS_TIMEOUT_CAP=15
+DESKTOPS_CAP=3
+[ "$MAX_WAIT" -le "$MAX_WAIT_CAP" ] || { echo "VAULT: VAULT_GATE_MAX_WAIT=$MAX_WAIT is held to $MAX_WAIT_CAP s: the hook's timeout allows no more." >&2; MAX_WAIT=$MAX_WAIT_CAP; }
+[ "$STATUS_TIMEOUT" -le "$STATUS_TIMEOUT_CAP" ] || { echo "VAULT: VAULT_GATE_STATUS_TIMEOUT=$STATUS_TIMEOUT is held to $STATUS_TIMEOUT_CAP s: the hook's timeout allows no more." >&2; STATUS_TIMEOUT=$STATUS_TIMEOUT_CAP; }
+# <<< vg_caps
 # Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait;
 # date +%s only where uptime is missing. VAULT_GATE_UPTIME: another file, for tests.
 UPTIME_FILE="${VAULT_GATE_UPTIME:-/proc/uptime}"
@@ -142,6 +150,14 @@ vg_config() {
 }
 # <<< vg_config
 vg_config "$CONFIG_FILE"
+# >>> vg_desktops: the desktops a headless host probes, at most DESKTOPS_CAP of them (each probe may take its 4 s
+# connect timeout; the hook's timeout is derived for that many). Split on blanks, never globbed.
+read -r -a DESKTOPS <<< "${REMOTE_DESKTOP:-${REMOTE_DESKTOPS:-katana wakizashi}}"
+if [ "${#DESKTOPS[@]}" -gt "$DESKTOPS_CAP" ]; then
+    echo "VAULT: ${#DESKTOPS[@]} desktops configured; probing the first $DESKTOPS_CAP: the hook's timeout allows no more." >&2
+    DESKTOPS=("${DESKTOPS[@]:0:$DESKTOPS_CAP}")
+fi
+# <<< vg_desktops
 
 # Lane hosts never unlock the vault (Sen 2026-11-17): a secret reaches a lane host only as a 0600 file the lead places.
 # A host with no vault CLI, or whose own (unsynced) config says LANE_HOST=1, refuses at once: no window, no card.
@@ -309,7 +325,7 @@ else
         SSH="${VAULT_GATE_SSH:-ssh}"
         pick_desktop() {   # the unlocked desktop with the most recent input; else the first reachable; else none
             local h best="" best_idle="" out idle locked
-            for h in ${REMOTE_DESKTOP:-${REMOTE_DESKTOPS:-katana wakizashi}}; do
+            for h in "${DESKTOPS[@]}"; do
                 out=$("$SSH" -o BatchMode=yes -o ConnectTimeout=4 "$h" 'gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null; gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive 2>/dev/null' 2>/dev/null) || continue
                 idle=$(sed -n 's/.*uint64 \([0-9][0-9]*\).*/\1/p' <<<"$out" | head -1); locked=$(grep -oE '\((true|false),\)' <<<"$out" | grep -oE 'true|false')
                 [ -n "$idle" ] || idle=999999999; [ "$locked" = true ] && idle=$((idle + 1000000000))   # a locked screen loses to any unlocked one

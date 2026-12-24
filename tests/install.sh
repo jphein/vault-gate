@@ -1181,16 +1181,16 @@ check "install: arrays, namerefs and integers on other names (one reading PATH) 
 num() { sed -n "$2" "$1" | head -1; }
 d_mk="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/python3.*|\1|p')"
 d_mt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/python3.*|\1|p')"
-d_st="$(num "$R/vault-gate.sh" 's/^STATUS_TIMEOUT="\${VAULT_GATE_STATUS_TIMEOUT:-\([0-9][0-9]*\)}"$/\1/p')"
+d_st="$(num "$R/vault-gate.sh" 's/^STATUS_TIMEOUT_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_cw="$(num "$R/vault-gate.sh" 's/^ *flock -w \([0-9][0-9]*\) 8 || exit 0$/\1/p')"
 d_lw="$(num "$R/vault-gate.sh" 's/^if ! flock -w \([0-9][0-9]*\) 9; then$/\1/p')"
 d_pc="$(num "$R/vault-gate.sh" 's/.*"\$SSH" -o BatchMode=yes -o ConnectTimeout=\([0-9][0-9]*\) "\$h".*/\1/p')"
-d_nd="$(num "$R/vault-gate.sh" 's/.*for h in \${REMOTE_DESKTOP:-\${REMOTE_DESKTOPS:-\([a-z ]*\)}}; do$/\1/p' | wc -w)"
+d_nd="$(num "$R/vault-gate.sh" 's/^DESKTOPS_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_oc="$(num "$R/vault-gate.sh" 's/.*"\$SSH" -o BatchMode=yes -o ConnectTimeout=\([0-9][0-9]*\) "\$desk".*/\1/p')"
-d_mw="$(num "$R/vault-gate.sh" 's/^MAX_WAIT="\${VAULT_GATE_MAX_WAIT:-\([0-9][0-9]*\)}".*/\1/p')"
+d_mw="$(num "$R/vault-gate.sh" 's/^MAX_WAIT_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_pi="$(num "$R/vault-gate.sh" 's/^POLL_INTERVAL=\([0-9][0-9]*\)$/\1/p')"
 check "the derivation reads every constant it rests on from the sources (matcher, status, both locks, ssh, desktops, wait, poll)" \
-  '[ -n "$d_mk" ] && [ -n "$d_mt" ] && [ -n "$d_st" ] && [ -n "$d_cw" ] && [ -n "$d_lw" ] && [ -n "$d_pc" ] && [ "$d_nd" -ge 1 ] && [ -n "$d_oc" ] && [ -n "$d_mw" ] && [ -n "$d_pi" ]'
+  '[ -n "$d_mk" ] && [ -n "$d_mt" ] && [ -n "$d_st" ] && [ -n "$d_cw" ] && [ -n "$d_lw" ] && [ -n "$d_pc" ] && [ "${d_nd:-0}" -ge 1 ] && [ -n "$d_oc" ] && [ -n "$d_mw" ] && [ -n "$d_pi" ]'
 # matcher + cached-token status + stale-token clear (its lock) + fresh status + launch lock + desktop probes + window
 # open + the wait + the last poll past the deadline (with LEFT=1: keyring 1+1, status 1+1, clear lock + 2 x (1+1), sleep)
 bound=$(( d_mt + d_mk + (d_st + 1) + d_cw + (d_st + 1) + d_lw + d_nd * d_pc + d_oc + d_mw + (2 + 2 + d_cw + 4 + d_pi) ))
@@ -1206,5 +1206,24 @@ check "--check: the old 130000 (read as ~36 h) is drift" '[ $RC -eq 1 ] && grep 
 hooked
 check "...and install puts the entry back with the derived timeout" '[ $RC -eq 0 ] && [ "$(jq -r "[.. | objects | select((.command? // \"\") | tostring | contains(\"vault-gate\")) | .timeout] | .[0]" "$H/.claude/settings.json")" = "$ht" ]'
 check "the README names the timeout install writes" 'grep -q "timeout $ht, matcher \`Bash\`" "$R/README.md"'
+
+
+# --- the overrides are capped (vault-gate #38, Sen 20:3x): VAULT_GATE_MAX_WAIT (env, up to 9999), VAULT_GATE_STATUS_TIMEOUT
+# (env, up to 999) and REMOTE_DESKTOPS (config, any number of hosts) could each push the real wait past HOOK_TIMEOUT,
+# and the hook would be cut mid-window. vault-gate.sh holds each to the cap the derivation above uses, with one line.
+caps="$(sed -n '/^# >>> vg_caps/,/^# <<< vg_caps/p' "$R/vault-gate.sh")"
+desk="$(sed -n '/^# >>> vg_desktops/,/^# <<< vg_desktops/p' "$R/vault-gate.sh")"
+capped() { env -i PATH=/usr/bin:/bin MAX_WAIT="$1" STATUS_TIMEOUT="$2" REMOTE_DESKTOPS="$3" /bin/bash -c "$caps
+$desk
+"'echo "R:$MAX_WAIT $STATUS_TIMEOUT ${#DESKTOPS[@]} ${DESKTOPS[*]}"' 2>&1; }
+o="$(capped 9999 999 'a b c d e')"
+check "overrides above the caps: the wait is held to $d_mw s, the status calls to $d_st s, the probes to the first $d_nd desktops" \
+  '[ -n "$caps" ] && [ -n "$desk" ] && [ "$(printf "%s\n" "$o" | tail -n 1)" = "R:$d_mw $d_st $d_nd $(echo a b c d e | cut -d" " -f1-"${d_nd:-0}")" ]'
+check "...each saying so in one line" '[ "$(printf "%s\n" "$o" | grep -c "^VAULT: .*the hook.s timeout allows no more")" = 3 ]'
+o="$(capped 5 3 'x')"
+check "values under the caps are kept, silently (tests shorten them)" '[ "$o" = "R:5 3 1 x" ]'
+o="$(capped 120 15 '')"
+check "the defaults (120 s, 15 s, two desktops) are within the caps: no line" '[ "$o" = "R:120 15 2 katana wakizashi" ]'
+check "the bound with every cap still fits HOOK_TIMEOUT" '[ "$bound" -le "$(sed -n "s/^HOOK_TIMEOUT=\([0-9][0-9]*\)$/\1/p" "$R/install.sh")" ]'
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]
