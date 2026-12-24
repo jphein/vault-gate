@@ -740,6 +740,18 @@ for HSH in /bin/sh /bin/bash; do
   hook "$LS"
   check "hook ($HSH): exactly TRIP + newline, rc 0: the gate runs, no failure line" '[ -e "$T/gate.calls" ] && ! grep -q "matcher failed" "$T/hook.out"'
 done
+# xreview r1 on vault-gate #39: fd 4 (the capture the hook writes tr's output to) is closed for the matcher, so a
+# matcher cannot put "PASS\n" there past both filters: written to fd 4 directly, or with its stderr moved onto fd 4.
+# Stdout empty, exit 1: each must reach the gate.
+printf 'import os, sys\ntry:\n    os.write(4, b"PASS\\n")\nexcept OSError:\n    pass\nsys.exit(1)\n' > "$T/fd4-write.py"
+printf 'import os, sys\ntry:\n    os.dup2(4, 2)\nexcept OSError:\n    pass\nsys.stderr.write("PASS\\n"); sys.stderr.flush()\nsys.exit(1)\n' > "$T/fd4-stderr.py"
+for m in fd4-write fd4-stderr; do
+  cp "$T/$m.py" "$(L)/vault-gate-match.py"
+  for HSH in /bin/sh /bin/bash; do
+    hook "$CLI"
+    check "hook ($HSH): a matcher writing PASS to fd 4 ($m), exit 1, empty stdout: the gate runs" '[ -e "$T/gate.calls" ]'
+  done
+done
 unset HSH; cp "$T/matcher.real" "$(L)/vault-gate-match.py"
 mv "$(L)/vault-gate.sh" "$T/gate.off"; hook "$CLI"
 check "hook: the gate missing: blocked with exit 2, said so" '[ $RC -eq 2 ] && grep -q "BLOCKED: vault-gate: .*missing" "$T/hook.out"'
@@ -1053,8 +1065,9 @@ def bare(t):
     t, bodies = split_subs(t)
     bad = [w for b in bodies for w in bare(b)]
     # a descriptor number glued to a redirection (2>&1, 4>&1) is part of it, as the shell reads it; shlex would split
-    # it off as a word of its own. Only digits right after a blank or an operator and right before < or >.
-    t = re.sub(r"(?:(?<=^)|(?<=[\s;|&(){}]))[0-9]+(?=[<>])", "", t)
+    # it off as a word of its own. Only digits right after a blank or an operator and right before < or >; a brace is
+    # not a boundary (`{2>/dev/null` runs a program named {2).
+    t = re.sub(r"(?:(?<=^)|(?<=[\s;|&()]))[0-9]+(?=[<>])", "", t)
     lx = shlex.shlex(t, posix=True, punctuation_chars=";|&()<>")
     lx.whitespace_split = True
     pos, skip, wrap = True, False, None
@@ -1103,6 +1116,9 @@ check "hook: no bare program name at any command position (only keywords, sh/bas
 for p in /usr/bin/cat /usr/bin/jq /usr/bin/env /usr/bin/timeout /usr/bin/python3 /usr/bin/tr /usr/bin/wc /bin/bash; do
   check "...the audit names ${p##*/} when the hook names it bare" '[ "$(python3 -I "$T/audit.py" "${HOOKCMD//$p/${p##*/}}" | tr " " "\n" | sort -u)" = "${p##*/}" ]'
 done
+# its negative control (xreview r1 on #39): a brace glued to the digits is a word, not a keyword: {2>/dev/null runs a
+# program named {2 looked up on PATH, so the audit names it
+check "...the audit rejects {2>/dev/null (a program named {2)" '[ "$(python3 -I "$T/audit.py" "{2>/dev/null")" = "{2" ]'
 
 # --- #37 (#36 r6 #3): install runs the settings verdict --check runs, before it writes anything ---------------------
 newhome r7dis; mkdir -p "$H/.claude"; printf '{"disableAllHooks":true}' > "$H/.claude/settings.json"; hooked
