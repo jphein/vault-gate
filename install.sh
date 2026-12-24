@@ -33,8 +33,27 @@ hook_cmd() { printf '%s\n' "${HOOK_TEMPLATE//@DIR@/$1}"; }
 HOOK_INSTALLED="$(hook_cmd '$HOME/.local/lib/vault-gate')"
 HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
 # the whole hook entry is {"type": "command", "command": <one of the two>, "timeout": HOOK_TIMEOUT}: a synchronous command
-# hook (no "async"), with a timeout (seconds) longer than the gate's unlock wait, so Claude Code never cuts it short
-HOOK_TIMEOUT=130000
+# hook (no "async"). Claude Code reads a command hook's "timeout" in SECONDS (130000 here before #38 was ~36 h: a hung
+# gate held the session that long). It has to outlast the longest wait the hook can legitimately hold a command, or
+# Claude Code cuts the gate short mid-unlock. That wait, every bounded step at its bound (tests/install.sh reads each
+# constant from the source and checks the sum against HOOK_WAIT_BOUND):
+#     12  the matcher: /usr/bin/timeout -k 2 10 in HOOK_TEMPLATE above
+#     16  vault-gate.sh: a cached token's status, STATUS_TIMEOUT 15 under timeout -k 1
+#      5  vault-gate.sh: clearing a stale token, token_clear's flock -w 5
+#     16  vault-gate.sh: the fresh status, STATUS_TIMEOUT again
+#     20  vault-gate.sh: the launch lock, flock -w 20
+#      8  vault-gate.sh: the desktop probes on a headless host, ssh ConnectTimeout=4 x 2 (katana, wakizashi)
+#      6  vault-gate.sh: opening the window there, ssh ConnectTimeout=6
+#    120  vault-gate.sh: the wait for the unlock, MAX_WAIT (by the clock). The window's 5 password attempts
+#         (vault-unlock.sh MAX_ATTEMPTS) run inside it and add nothing: the gate stops at the deadline, or at once on
+#         the window's "failed"
+#     14  vault-gate.sh: the last poll, started 1 s before the deadline (LEFT=1): keyring 1+1, status 1+1, a stale
+#         token's clear 5 + 2 x (1+1), the 1 s sleep
+#    217  in all; plus 83 s (38 %) for the steps with no bound of their own: the first keyring lookup and a pre-wait
+#         clear's keyring calls, loginctl, the ssh commands once connected, ask add. Each takes about a second when
+#         healthy; a hang there beyond the margin ends the hook at 300 s.
+HOOK_WAIT_BOUND=217
+HOOK_TIMEOUT=300
 if [ "$MODE" = print ]; then
     case "${2:-}" in
         "") printf '%s\n' "$HOOK_INSTALLED" ;;
@@ -670,7 +689,7 @@ PYEOF
                 elif [ "$t" = allowManagedHooksOnly ]; then wrong "$from sets allowManagedHooksOnly, and managed settings carry no good vault-gate hook: the gate never runs"
                 else wrong "$from ($scope settings) sets $t: Claude Code started there runs no hook but managed ones, so the gate never runs (a hook in managed settings would survive it)"; fi ;;
             other) wrong "hook in $from names $t, and is not the command install.sh writes (install.sh --print-hook)" ;;
-            entry) wrong "hook in $from has the command install.sh writes, but its entry is $t, not {\"type\": \"command\", \"timeout\": $HOOK_TIMEOUT} (a prompt or async hook, or a short timeout, does not block)" ;;
+            entry) wrong "hook in $from has the command install.sh writes, but its entry is $t, not {\"type\": \"command\", \"timeout\": $HOOK_TIMEOUT} (a prompt or async hook, or a short timeout, does not block; a long one, such as 130000 s, holds a hung gate for hours)" ;;
             installed|shared)
                 st="$(hook_state "$kind" "$m")"
                 form="the command install.sh writes"; [ "$kind" = installed ] || form="$form, shared-links form"
