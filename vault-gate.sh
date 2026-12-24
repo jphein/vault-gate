@@ -216,13 +216,16 @@ cli_status() {   # cli_status <secs> [token]: "unlocked", "locked", "unauthentic
 }
 
 token_clear() {   # clear ONLY the value we found stale, under the lock the publisher (vault-unlock.sh) also takes
-    local stale="$1"   # token_clear <token> [secs]: with secs, each keyring call is bounded to that many seconds
-    local bound=()
-    [ -n "${2:-}" ] && bound=(timeout -k 1 "$2")
+    local stale="$1"   # token_clear <token> [deadline]: with the wait's deadline, each keyring call is bounded by the
+    # time left WHEN IT STARTS (now_left after the lock, and again before the clear): one reading taken before the
+    # lock let a 5 s lock wait and a slow lookup each reuse it, about LEFT + 7 s past the deadline (xreview r1, #38)
     (
         flock -w 5 8 || exit 0
+        local bound=()
+        [ -z "${2:-}" ] || { DEADLINE="$2"; now_left; bound=(timeout -k 1 "$LEFT"); }   # recompute: after the lock
         # clear only the backend(s) that actually hold the stale value: a fresh token in the other one survives
         if [ "$STORAGE" = "keyring" ] && [ "$("${bound[@]}" secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)" = "$stale" ]; then
+            [ -z "${2:-}" ] || { now_left; bound=(timeout -k 1 "$LEFT"); }   # recompute: before the clear
             "${bound[@]}" secret-tool clear service vault-gate account bw-session 2>/dev/null || true
         fi
         if [ -f "$SESSION_FILE" ] && [ "$(cat "$SESSION_FILE")" = "$stale" ]; then
@@ -428,9 +431,10 @@ fi
 
 # MAX_WAIT is seconds by the clock, not a count of polls: a slow poll (a keyring lookup, the CLI's status) used to
 # stretch the wait well past MAX_WAIT. The wait now ends at the first check after the deadline, and the poll's keyring
-# lookup, status call and stale-token clear are each bounded by the time left (at least 1 s; the clear's lock wait is
-# 5 s), so the overrun is bounded too. The steps before the wait (the first token check, the desktop probe, opening
-# the window) are outside MAX_WAIT.
+# lookup, status call and stale-token clear are each bounded by the time left, read again as each call starts (at
+# least 1 s; the clear's lock wait is 5 s), so the overrun is bounded too: the call that crosses the deadline ends
+# within 1 + 1 s of it and every later one gets 1 s (install.sh's 14 s last-poll term). The steps before the wait
+# (the first token check, the desktop probe, opening the window) are outside MAX_WAIT.
 DEADLINE=""
 now_left; WAIT_START=$NOW
 DEADLINE=$((WAIT_START + MAX_WAIT))
@@ -446,7 +450,7 @@ while now_left; [ "$NOW" -lt "$DEADLINE" ]; do
             echo "VAULT: Unlocked successfully. Proceeding." >&2
             exit 0
         fi
-        case "$VERIFY" in locked|unauthenticated) now_left; token_clear "$TOKEN" "$LEFT" ;; esac   # only a definite bad token is cleared
+        case "$VERIFY" in locked|unauthenticated) token_clear "$TOKEN" "$DEADLINE" ;; esac   # only a definite bad token is cleared
     fi
 
     if [ -f "$STATUS_FILE" ]; then

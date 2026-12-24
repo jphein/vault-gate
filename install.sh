@@ -48,8 +48,10 @@ HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
 #    120  vault-gate.sh: the wait for the unlock, MAX_WAIT (by the clock). The window's 5 password attempts
 #         (vault-unlock.sh MAX_ATTEMPTS) run inside it and add nothing: the gate stops at the deadline, or at once on
 #         the window's "failed"
-#     14  vault-gate.sh: the last poll, started 1 s before the deadline (LEFT=1): keyring 1+1, status 1+1, a stale
-#         token's clear 5 + 2 x (1+1), the 1 s sleep
+#     14  vault-gate.sh: the last poll, past the deadline: keyring 1+1, status 1+1, a stale token's clear 5 + 2 x (1+1),
+#         the 1 s sleep. Each keyring/status call is bounded by the time left read as it starts (LEFT, at least 1), so
+#         a poll that starts earlier ends the call crossing the deadline within 1+1 of it and adds no more
+#         (tests/run.sh: a slow stale-token clear)
 #    221  in all; plus 79 s (36 %) for the steps with no bound of their own: the first keyring lookup and a pre-wait
 #         clear's keyring calls, loginctl, the ssh commands once connected, ask add. Each takes about a second when
 #         healthy; a hang there beyond the margin ends the hook at 300 s.
