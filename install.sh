@@ -17,16 +17,35 @@ esac
 
 # hook_cmd DIR: the PreToolUse-Bash hook, one line of POSIX sh, finding the matcher and the gate in DIR (text, expanded
 # when the hook runs). The matcher answers TRIP + exit 0 or PASS + exit 1; only PASS + 1 lets the command through
-# without the gate. Anything else (matcher missing or unreadable, no python3 or jq, a crash, a timeout, input jq
-# cannot read) runs the gate: it decides. A gate that is missing, or fails with anything but 0 or 2, blocks (exit 2).
+# without the gate, read byte for byte: stdout exactly "PASS\n" (NULs mapped to \001 by tr, so none is dropped; a
+# trailing x keeps $( ) from eating newlines) and nothing on stderr (its bytes counted by wc). The exit code and that
+# count ride in the same capture (" <rc> <count>x"), as POSIX sh has no pipefail (xreview r1 on claude-config #417:
+# a bare $( ) let "PASS\n\n", "PASS<NUL>" or PASS plus stderr through). Fd 4 (where tr writes into the capture) is
+# closed for the matcher (4>&-): a matcher that malfunctions cannot put PASS there past both filters (xreview r1 on
+# #39). That guards against a faulty matcher, not a hostile one: a hostile matcher could open /proc/<ppid>/fd/4, or
+# simply print PASS, and no check of the capture isolates the hook from it. The matcher is trusted code at a fixed path
+# the user owns (xreview r2 on #39).
+# Bounded (xreview r2 on #39): Claude Code's hook timeout is assumed to fail OPEN (the command may run; not shown
+# otherwise), so every step the hook runs that can be held by the matcher or a process it leaves behind has a bound of
+# its own. The matcher is cut at 10 s (SIGKILL at 12); tr and wc, which read its stdout and stderr, each run under
+# /usr/bin/timeout -k 1 13 (SIGKILL at 14), so a child the matcher leaves holding either cannot keep the capture
+# waiting, and neither is cut before the matcher's own bound. A tr that is cut (or fails) adds " cut<status>" after
+# whatever it wrote, so the capture cannot equal the PASS answer and the failure line shows it (rc cut124). wc -c
+# prints its count only at the end of its input (xreview r3 on #39): a wc cut while its input is still held open, as a
+# child holding the matcher's stderr keeps it, prints no count, so the count field is empty and cannot read 0. A wc cut
+# after EOF may still have printed 0, and that 0 is true: EOF with no bytes means the matcher's stderr was empty, so no
+# wrong answer passes. Either way the gate decides. Not under a timeout: cat and
+# jq, which read only the input Claude Code writes whole and closes. Anything else
+# (matcher missing or unreadable, no python3 or jq, a crash, a timeout, input jq cannot read) runs the gate: it decides. A gate that is missing, or fails with anything but 0 or 2, blocks (exit 2).
 # Every program it starts is named by absolute path, never looked up on PATH: cat (its input), jq, and the matcher under
-# env -i with an absolute timeout and python3 -I. Every other command word is a shell keyword or a builtin of both sh
-# and bash (echo, printf, [, return, exit); tests/install.sh checks that no other bare word stands at a command position. The gate runs as /bin/bash -p with BASH_ENV, ENV, SHELLOPTS and BASHOPTS removed, so
+# env -i with an absolute timeout and python3 -I; the answer through tr and wc. Every other command word is a shell
+# keyword or a builtin of both sh and bash (echo, printf, [, return, exit); tests/install.sh checks that no other bare
+# word stands at a command position. The gate runs as /bin/bash -p with BASH_ENV, ENV, SHELLOPTS and BASHOPTS removed, so
 # no startup file and no exported function or option runs before its first line (bash --norc does not stop BASH_ENV).
 # Not covered here: the shell Claude Code runs this line in reads its own environment first (install.sh --check
 # refuses a BASH_ENV, ENV, SHELLOPTS, BASHOPTS or exported function in the environment it runs in).
 HOOK_TEMPLATE="$(cat <<'HOOK'
-I="$(/usr/bin/cat)"; L="@DIR@"; g() { if [ ! -f "$L/vault-gate.sh" ]; then echo "BLOCKED: vault-gate: $L/vault-gate.sh is missing; refusing a command that may run bw (fail closed)." >&2; return 2; fi; /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS /bin/bash -p "$L/vault-gate.sh" </dev/null; s=$?; if [ "$s" -ne 0 ] && [ "$s" -ne 2 ]; then echo "BLOCKED: vault-gate.sh failed (rc $s); refusing a command that may run bw (fail closed)." >&2; return 2; fi; return "$s"; }; if C="$(printf '%s' "$I" | /usr/bin/jq -r '.tool_input.command // ""')"; then V="$(printf '%s' "$C" | /usr/bin/env -i /usr/bin/timeout -k 2 10 /usr/bin/python3 -I "$L/vault-gate-match.py")"; r=$?; else V=""; r=99; fi; if [ "$r" -eq 1 ] && [ "$V" = PASS ]; then exit 0; fi; if [ "$r" -ne 0 ] || [ "$V" != TRIP ]; then echo "vault-gate: the matcher failed (rc $r); fail closed: the gate decides" >&2; fi; g
+I="$(/usr/bin/cat)"; L="@DIR@"; g() { if [ ! -f "$L/vault-gate.sh" ]; then echo "BLOCKED: vault-gate: $L/vault-gate.sh is missing; refusing a command that may run bw (fail closed)." >&2; return 2; fi; /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS /bin/bash -p "$L/vault-gate.sh" </dev/null; s=$?; if [ "$s" -ne 0 ] && [ "$s" -ne 2 ]; then echo "BLOCKED: vault-gate.sh failed (rc $s); refusing a command that may run bw (fail closed)." >&2; return 2; fi; return "$s"; }; N="$(printf '\nx')"; N="${N%x}"; if C="$(printf '%s' "$I" | /usr/bin/jq -r '.tool_input.command // ""')"; then A="$( { E="$( { { printf '%s' "$C" | /usr/bin/env -i /usr/bin/timeout -k 2 10 /usr/bin/python3 -I "$L/vault-gate-match.py" 4>&-; printf ' %s' "$?"; } | { /usr/bin/timeout -k 1 13 /usr/bin/tr '\000' '\001' || printf ' cut%s' "$?"; } >&4; } 2>&1 | /usr/bin/timeout -k 1 13 /usr/bin/wc -c)"; printf ' %s' "$E"; } 4>&1; printf x)"; t="${A% *}"; r="${t##* }"; else A=""; r=99; fi; if [ "$A" = "PASS$N 1 0x" ]; then exit 0; fi; if [ "$A" != "TRIP$N 0 0x" ]; then echo "vault-gate: the matcher failed (rc $r); fail closed: the gate decides" >&2; fi; g
 HOOK
 )"
 hook_cmd() { printf '%s\n' "${HOOK_TEMPLATE//@DIR@/$1}"; }
@@ -37,7 +56,8 @@ HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
 # gate held the session that long). It has to outlast the longest wait the hook can legitimately hold a command, or
 # Claude Code cuts the gate short mid-unlock. That wait, every bounded step at its bound (tests/install.sh reads each
 # constant from the source and checks the sum against HOOK_WAIT_BOUND):
-#     12  the matcher: /usr/bin/timeout -k 2 10 in HOOK_TEMPLATE above
+#     14  the matcher's answer: the matcher under /usr/bin/timeout -k 2 10 (12), read through tr and wc, each under
+#         /usr/bin/timeout -k 1 13 (14), all three at once (HOOK_TEMPLATE above); the longest of them
 #     16  vault-gate.sh: a cached token's status, STATUS_TIMEOUT 15 under timeout -k 1
 #      5  vault-gate.sh: clearing a stale token, token_clear's flock -w 5
 #     16  vault-gate.sh: the fresh status, STATUS_TIMEOUT again
@@ -52,15 +72,17 @@ HOOK_SHARED="$(hook_cmd '$HOME/.claude/scripts')"
 #         the 1 s sleep. Each keyring/status call is bounded by the time left read as it starts (LEFT, at least 1), so
 #         a poll that starts earlier ends the call crossing the deadline within 1+1 of it and adds no more
 #         (tests/run.sh: a slow stale-token clear)
-#    221  in all; plus 79 s (36 %) for the steps with no bound of their own: the first keyring lookup and a pre-wait
-#         clear's keyring calls, loginctl, the ssh commands once connected, ask add. Each takes about a second when
-#         healthy; a hang there beyond the margin ends the hook at 300 s.
+#    223  in all; plus 77 s (35 %) for the steps with no bound of their own, all in vault-gate.sh: the first keyring
+#         lookup and a pre-wait clear's keyring calls, loginctl, the ssh commands once connected, ask add. Each takes
+#         about a second when healthy; a hang there beyond the margin reaches the 300 s hook timeout, which is assumed
+#         to fail open (above). Each step of the hook the matcher could hold is in the sum (cat and jq, unbounded, read
+#         only Claude Code's own input).
 # The overrides are CAPPED at those values, or the sum would not hold: vault-gate.sh's vg_caps holds
 # VAULT_GATE_MAX_WAIT (env, 0-9999) to MAX_WAIT_CAP 120 and VAULT_GATE_STATUS_TIMEOUT (env, 1-999) to
 # STATUS_TIMEOUT_CAP 15, and vg_desktops probes at most DESKTOPS_CAP 3 of REMOTE_DESKTOPS (config, any number), each
 # with one line saying so; lower values are kept (tests shorten them). The derivation above is at the caps
 # (tests/install.sh reads them from vault-gate.sh). Install says so too, below, for an override in its own environment.
-HOOK_WAIT_BOUND=221
+HOOK_WAIT_BOUND=223
 HOOK_TIMEOUT=300
 if [ "$MODE" = print ]; then
     case "${2:-}" in
