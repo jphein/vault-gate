@@ -122,6 +122,14 @@ trip|shopt -s expand_aliases<NL>for i in 1 2; do eval b; alias b=bw; done
 trip|b status; alias b=bw
 pass|alias a='eval a' a='eval a'; a
 pass|alias a='b; b' b='a; a'; a
+# discovery that needs an earlier discovery: each loop pass defines what the next one uses (xreview r6 on #34);
+# two fixed passes stopped one short, so discovery runs to a fixed point under the work budget
+trip|shopt -s expand_aliases<NL>for i in 1 2 3 4; do eval c; eval b; eval a; alias a='alias b="alias c=bw"'; done
+trip|shopt -s expand_aliases<NL>for i in 1 2 3 4 5; do eval d; eval c; eval b; eval a; alias a='alias b="alias c=\"alias d=bw\""'; done
+trip|shopt -s expand_aliases<NL>for i in 1 2 3; do "$X" status; eval a; alias a='X=/usr/bin/bw'; done
+trip|shopt -s expand_aliases<NL>for i in 1 2 3 4; do c status; d; e; alias e='alias d="alias c=bw"'; done
+pass|shopt -s expand_aliases<NL>for i in 1 2 3 4; do eval c; eval b; eval a; alias a='alias b="alias c=ls"'; done
+pass|shopt -s expand_aliases<NL>for i in 1 2 3; do "$X" status; eval a; alias a='X=/usr/bin/ls'; done
 trip|bash --norc -c -- '-; bw status'
 trip|bash -c '+x; bw status'
 CASES
