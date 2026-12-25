@@ -122,6 +122,14 @@ trip|shopt -s expand_aliases<NL>for i in 1 2; do eval b; alias b=bw; done
 trip|b status; alias b=bw
 pass|alias a='eval a' a='eval a'; a
 pass|alias a='b; b' b='a; a'; a
+# discovery that needs an earlier discovery: each loop pass defines what the next one uses (xreview r6 on #34);
+# two fixed passes stopped one short, so discovery runs to a fixed point under the work budget
+trip|shopt -s expand_aliases<NL>for i in 1 2 3 4; do eval c; eval b; eval a; alias a='alias b="alias c=bw"'; done
+trip|shopt -s expand_aliases<NL>for i in 1 2 3 4 5; do eval d; eval c; eval b; eval a; alias a='alias b="alias c=\"alias d=bw\""'; done
+trip|shopt -s expand_aliases<NL>for i in 1 2 3; do "$X" status; eval a; alias a='X=/usr/bin/bw'; done
+trip|shopt -s expand_aliases<NL>for i in 1 2 3 4; do c status; d; e; alias e='alias d="alias c=bw"'; done
+pass|shopt -s expand_aliases<NL>for i in 1 2 3 4; do eval c; eval b; eval a; alias a='alias b="alias c=ls"'; done
+pass|shopt -s expand_aliases<NL>for i in 1 2 3; do "$X" status; eval a; alias a='X=/usr/bin/ls'; done
 trip|bash --norc -c -- '-; bw status'
 trip|bash -c '+x; bw status'
 CASES
@@ -133,5 +141,17 @@ n=$((n+1)); if [ "$rc" = 0 ] && [ "$out" = TRIP ]; then echo "ok:   trip deep al
 blow="alias"; for i in $(seq 0 39); do blow="$blow a$i='a$((i+1)); a$((i+1))'"; done; blow="$blow; a0"
 s=$(date +%s); out=$(timeout 20 python3 -I "$R/vault-gate-match.py" "$blow" 2>&1); rc=$?; e=$(( $(date +%s) - s ))
 n=$((n+1)); if [ "$rc" = 0 ] && [ "$out" = TRIP ] && [ "$e" -le 10 ]; then echo "ok:   trip alias blow-up in ${e}s"; else echo "FAIL: alias blow-up rc=$rc '$out' ${e}s"; fails=$((fails+1)); fi
+# the discovery passes are bounded: with PASS_MAX lowered to 2, a harmless chain that needs 4 passes runs past the
+# bound, and running past it gates (fail closed); the same text under the real bound passes (a case above)
+bound=$(timeout 20 python3 -I - "$R/vault-gate-match.py" 2>&1 <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("vgm", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+case = "shopt -s expand_aliases\nfor i in 1 2 3 4; do eval c; eval b; eval a; alias a='alias b=\"alias c=ls\"'; done"
+real = m.trips(case)
+m.PASS_MAX = 2
+print("real", "TRIP" if real else "PASS", "low", "TRIP" if m.trips(case) else "PASS")
+PY
+)
+n=$((n+1)); if [ "$bound" = "real PASS low TRIP" ]; then echo "ok:   pass bound: past PASS_MAX gates"; else echo "FAIL: pass bound '$bound'"; fails=$((fails+1)); fi
 echo "$n checks, $fails failure(s)"
 [ "$fails" = 0 ]

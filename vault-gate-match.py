@@ -167,6 +167,7 @@ class Budget(Exception):
 
 WORK = [0]
 WORK_MAX = 20000       # head_is_bw calls per verdict; real commands use well under a hundred
+PASS_MAX = 64          # discovery passes per verdict (trips): a pass past this gates, as the work budget does
 EXPANDING: set = set() # aliases being expanded right now, across nested -c / eval text too (a cycle stops here)
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 
@@ -371,9 +372,20 @@ def _trips(text: str) -> bool:
 def trips(text: str) -> bool:
     BW_VARS.clear(); ALIASES.clear(); EXPANDING.clear(); WORK[0] = 0
     try:
-        # a second pass with what the first learned: a loop can use an alias or variable before the line that sets
-        # it (for i in 1 2; do eval b; alias b=bw; done); in straight code this over-trips, never misses
-        return _trips(text) or (bool(ALIASES or BW_VARS) and _trips(text))
+        # passes with what the earlier ones learned, until a pass learns nothing new: a loop can use an alias or
+        # variable before the line that sets it (for i in 1 2; do eval b; alias b=bw; done), and what one pass learns
+        # can define what the next one uses (eval a defines b, eval b defines c=bw). In straight code this over-trips,
+        # never misses. What is learned only grows and comes from the text, so it ends; the work budget (WORK_MAX,
+        # counted across every pass) and PASS_MAX bound it, and running past either gates.
+        known = None
+        for _ in range(PASS_MAX):
+            if _trips(text):
+                return True
+            now = (frozenset(BW_VARS), frozenset((k, tuple(v)) for k, v in ALIASES.items()))
+            if now == known or not (ALIASES or BW_VARS):
+                return False
+            known = now
+        raise Budget()
     except (Budget, RecursionError):                       # an alias chain deeper than the stack is no reason to pass
         return True
     except Exception:                                      # a parser failure never skips the gate
