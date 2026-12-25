@@ -124,6 +124,22 @@ pass|alias a='eval a' a='eval a'; a
 pass|alias a='b; b' b='a; a'; a
 trip|bash --norc -c -- '-; bw status'
 trip|bash -c '+x; bw status'
+# a wrapper's option cluster that ends in an operand letter takes the next word as its operand (xreview r6 on #34)
+trip|echo x | xargs -rn 1 bw get item
+trip|echo x | xargs -0rn 1 bw get item
+trip|echo x | xargs -rP 4 bw get item
+trip|sudo -Eu x bw status
+trip|sudo -nEu root bw status
+trip|env -iu HOME bw status
+trip|ionice -tc 3 bw status
+trip|sudo -Eu x xargs -rn 1 bw get item
+# the operand stays inside the cluster when letters follow the operand letter (unchanged)
+trip|echo x | xargs -rn1 bw get item
+trip|sudo -Eux bw status
+trip|echo x | xargs -n1 bw get item
+pass|echo x | xargs -rn 1 echo bw
+pass|sudo -Eu x echo bw
+pass|sudo -Eu bw echo hi
 CASES
 # a deep acyclic alias chain (1200 links) ends in bw: deeper than the stack, so it gates
 deep="shopt -s expand_aliases"$'\n'"alias"; for i in $(seq 0 1199); do deep="$deep a$i=a$((i+1))"; done; deep="$deep a1200=bw"$'\n'"a0 status"

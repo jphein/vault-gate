@@ -264,7 +264,10 @@ def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
                 if o.startswith("--"):
                     i += 1 + (1 if o in long_ops else 0); continue
                 if o.startswith("-") and len(o) > 1:
-                    i += 1 + (1 if (len(o) == 2 and o[1] in short_ops) else 0); continue
+                    # a cluster (-rn, -Eu): the first operand letter takes the rest of the cluster as its value, or the
+                    # next word when it is the last letter (xargs -rn 1, sudo -Eu x); -n1 keeps its value inside
+                    k = next((j for j, c in enumerate(o[1:], 1) if c in short_ops), None)
+                    i += 1 + (1 if k == len(o) - 1 else 0); continue
                 if base == "env" and "=" in o:
                     i += 1; continue
                 break
