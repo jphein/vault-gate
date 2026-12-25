@@ -141,5 +141,17 @@ n=$((n+1)); if [ "$rc" = 0 ] && [ "$out" = TRIP ]; then echo "ok:   trip deep al
 blow="alias"; for i in $(seq 0 39); do blow="$blow a$i='a$((i+1)); a$((i+1))'"; done; blow="$blow; a0"
 s=$(date +%s); out=$(timeout 20 python3 -I "$R/vault-gate-match.py" "$blow" 2>&1); rc=$?; e=$(( $(date +%s) - s ))
 n=$((n+1)); if [ "$rc" = 0 ] && [ "$out" = TRIP ] && [ "$e" -le 10 ]; then echo "ok:   trip alias blow-up in ${e}s"; else echo "FAIL: alias blow-up rc=$rc '$out' ${e}s"; fails=$((fails+1)); fi
+# the discovery passes are bounded: with PASS_MAX lowered to 2, a harmless chain that needs 4 passes runs past the
+# bound, and running past it gates (fail closed); the same text under the real bound passes (a case above)
+bound=$(timeout 20 python3 -I - "$R/vault-gate-match.py" 2>&1 <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("vgm", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+case = "shopt -s expand_aliases\nfor i in 1 2 3 4; do eval c; eval b; eval a; alias a='alias b=\"alias c=ls\"'; done"
+real = m.trips(case)
+m.PASS_MAX = 2
+print("real", "TRIP" if real else "PASS", "low", "TRIP" if m.trips(case) else "PASS")
+PY
+)
+n=$((n+1)); if [ "$bound" = "real PASS low TRIP" ]; then echo "ok:   pass bound: past PASS_MAX gates"; else echo "FAIL: pass bound '$bound'"; fails=$((fails+1)); fi
 echo "$n checks, $fails failure(s)"
 [ "$fails" = 0 ]
