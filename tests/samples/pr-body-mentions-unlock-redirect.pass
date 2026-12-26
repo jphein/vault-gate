@@ -1,0 +1,5 @@
+gh pr create --title "fix: refuse an unlock whose stdout is a file" --body "$(cat <<'EOF'
+Running `bw unlock --raw > token.txt` swallows the password prompt (stdout is a file, not the terminal).
+Use `bw unlock --raw | tee token.txt`, or let the gate's own unlock window do it.
+EOF
+)" > pr-url.txt 2>&1

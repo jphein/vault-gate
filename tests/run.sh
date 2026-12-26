@@ -31,6 +31,11 @@ VIN='bw list items'   verdict "TRIP + exit 0 for a command that runs the CLI (st
 VIN=''                verdict "TRIP + exit 0 for a command that runs the CLI (argv)" 0 $'TRIP\n' "$R/vault-gate-match.py" 'bw status'
 VIN=''                verdict "PASS + exit 1 for empty input" 1 $'PASS\n' "$R/vault-gate-match.py"
 VIN='echo "bw is a word"' verdict "PASS for the CLI's name inside quotes" 1 $'PASS\n' "$R/vault-gate-match.py"
+# --refuse: an unlock whose stdout goes to a file (Flow 8e17a741). REFUSE + exit 0, else ALLOW + exit 1.
+VIN='bw unlock --raw > token.txt' verdict "--refuse: REFUSE + exit 0 for an unlock to a file (stdin)" 0 $'REFUSE\n' "$R/vault-gate-match.py" --refuse
+VIN='bw unlock --raw | tee token.txt' verdict "--refuse: ALLOW + exit 1 for an unlock through tee" 1 $'ALLOW\n' "$R/vault-gate-match.py" --refuse
+VIN='bw status > s.json' verdict "--refuse: ALLOW + exit 1 for another subcommand to a file" 1 $'ALLOW\n' "$R/vault-gate-match.py" --refuse
+VIN='ls -la'          verdict "--refuse: ALLOW + exit 1 for a command that does not run the CLI" 1 $'ALLOW\n' "$R/vault-gate-match.py" --refuse
 # stdout that cannot take the word (full, closed): the exit code alone answers, as before, and nothing goes to stderr
 nostdout "stdout full, runs the CLI: exit 0, no stderr" 0 full "$R/vault-gate-match.py" 'bw status'
 nostdout "stdout full, does not: exit 1, no stderr" 1 full "$R/vault-gate-match.py" 'ls -la'
@@ -389,6 +394,9 @@ out=$(PATH="$T/bin:$PATH" HOME="$T" bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
 mkdir -p "$T/.npm-global/bin"; printf '#!/bin/sh\necho real-cli-ran\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/.npm-global/bin/bw"
 out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = real-cli-ran ] && ok "wrapper with a CLI present: execs it" || bad "wrapper with CLI: rc=$rc out=$out"
+# bw-wrapper.sh refuses an unlock whose stdout is a regular file (Flow 8e17a741): its own file, a stub CLI
+bash "$R/tests/unlock-redirect.sh" > "$T/unlock-redirect.out" 2>&1 && ok "unlock-redirect: $(grep -c '^ok:' "$T/unlock-redirect.out") cases ALL PASS (tests/unlock-redirect.sh)" \
+  || { bad "unlock-redirect: $(grep -c '^FAIL' "$T/unlock-redirect.out") failing (tests/unlock-redirect.sh)"; grep '^FAIL' "$T/unlock-redirect.out" | head -5; }
 printf 'LANE_HOST=1\n' > "$T/.config/vault-gate/config"
 out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
 [ $rc -eq 2 ] && [[ "$out" != *real-cli-ran* ]] && ok "wrapper on a LANE_HOST=1 host: exit 2 even with a CLI" || bad "wrapper lane: rc=$rc out=$out"

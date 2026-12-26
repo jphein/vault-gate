@@ -110,3 +110,122 @@ pass|X="$(echo "(" <NL>)"; echo done
 trip|X="$(echo "(" <NL>)"<NL>bw status
 trip|(bw status;)
 trip|true;bw status
+# Unlock with its stdout sent to a file (Flow 8e17a741): `vault-gate-match.py --refuse` says REFUSE (exit 0) or ALLOW (exit 1).
+# refuse = an unlock whose stdout goes to a file; allow = a command that runs the CLI but must not be refused.
+# Every trip|/pass| line above and every sample must ALLOW as well (run_fixtures checks both).
+refuse|bw unlock > f
+refuse|bw unlock --raw > f
+refuse|bw unlock --raw >> f
+refuse|bw unlock --raw 1> f
+refuse|bw unlock --raw 1>> f
+refuse|bw unlock --raw >| f
+refuse|bw unlock --raw &> f
+refuse|bw unlock --raw &>> f
+refuse|bw unlock --raw >f
+refuse|bw unlock --raw>f
+refuse|bw unlock>>f
+refuse|bw unlock --raw >>"$HOME/token"
+refuse|bw unlock --raw > "$HOME/.cache/token"
+refuse|bw unlock --raw > $OUT
+refuse|bw unlock --raw > ${OUT}
+refuse|bw unlock --raw 2>&1 > f
+refuse|bw unlock --raw >&f
+refuse|> f bw unlock --raw
+refuse|bw > f unlock --raw
+refuse|bw --nointeraction unlock > f
+refuse|bw --session x unlock > f
+refuse|bw --raw unlock > f
+refuse|echo "$(bw unlock --raw)" > f
+refuse|X=$(bw unlock --raw) > f
+refuse|cd ~ && bw unlock --raw > f
+refuse|echo a; bw unlock > f
+refuse|cat pw | bw unlock --raw > f
+refuse|true || bw unlock --raw >> f
+refuse|sudo bw unlock --raw > f
+refuse|timeout 60 bw unlock --raw > f
+refuse|BW_SESSION= bw unlock --raw > f
+refuse|~/.npm-global/bin/bw unlock --raw > f
+refuse|BW=~/.npm-global/bin/bw; "$BW" unlock --raw > f
+refuse|bash -c 'bw unlock --raw > f'
+refuse|bash -c 'bw unlock --raw' > f
+refuse|echo x<NL>bw unlock --raw > f
+refuse|bw unlock --raw > f "unbalanced
+# xreview r1 (PR 33): descriptor copies are followed in order, a group's redirect reaches the unlock inside it,
+# exec sends the rest of the command's stdout, and a parse failure refuses with the redirect BEFORE unlock too.
+refuse|bw unlock --raw 3>token.txt 1>&3
+refuse|bw unlock --raw 2>token.txt 1>&2
+refuse|bw unlock --raw 1>&5
+refuse|exec 5>token.txt; bw unlock --raw >&5
+refuse|(bw unlock --raw) >token.txt
+refuse|( bw unlock --raw ) > token.txt
+refuse|{ bw unlock --raw; } >token.txt
+refuse|{ bw unlock --raw; } &>> token.txt
+refuse|exec >token.txt; bw unlock --raw
+refuse|exec 1>token.txt<NL>bw unlock --raw
+refuse|>token.txt bw unlock --raw "unbalanced
+# xreview r2 (PR 33): scope the matcher cannot follow (subshells, groups across lines, compound commands, functions,
+# exec inside a subshell) is judged as a whole and refuses when any redirect may put stdout on a file; <> opens an
+# output; N>&M- closes M. Over-refusing a scoped text is intended (the caller rewrites with a pipe to tee).
+refuse|exec >f; (exec >/dev/null); bw unlock --raw
+refuse|exec >f; x=$(exec >/dev/null); bw unlock --raw
+refuse|(<NL>  bw unlock --raw<NL>) >f
+refuse|{<NL>  bw unlock --raw<NL>} >f
+refuse|if true; then bw unlock --raw; fi >f
+refuse|while bw unlock --raw; do break; done >f
+refuse|for x in once; do bw unlock --raw; done >f
+refuse|f(){ bw unlock --raw; }; f >f
+refuse|bw unlock --raw 1<>f
+refuse|exec 1<>f; bw unlock --raw
+refuse|exec 3>f; exec 1>&3-; bw unlock --raw
+refuse|{ bw unlock --raw >/dev/null; } >f
+allow|exec 1>/dev/null; exec 2>&1-; bw unlock --raw
+allow|bw unlock --raw <>/dev/null
+allow|if true; then bw unlock --raw; fi 2>err.txt
+allow|for x in once; do bw unlock --raw | tee f; done
+allow|bw unlock --raw >unused >/dev/null
+allow|bw unlock --raw 3>token.txt
+allow|key=$(bw unlock --raw); printf ok >status.txt
+allow|(bw unlock --raw) 2>err.txt
+allow|{ bw unlock --raw; } | tee f
+allow|exec 2>err.txt; bw unlock --raw
+allow|bw unlock
+allow|bw unlock --raw | tee f
+allow|bw unlock --raw | tee -a f
+allow|bw unlock 2> f
+allow|bw unlock --raw 2>> f
+allow|bw unlock > /dev/null
+allow|bw unlock --raw >/dev/null
+allow|bw unlock --raw >| /dev/null
+allow|bw unlock --raw>/dev/null
+allow|bw unlock 2>&1
+allow|bw unlock --raw 2>&1 | tee f
+allow|bw unlock >&2
+allow|bw unlock 1>&2
+allow|bw unlock; echo x > f
+allow|bw unlock && echo x > f
+allow|bw unlock --raw | cat > f
+allow|bw status > f
+allow|bw get password x > f
+allow|bw list items >> f
+allow|bw sync &> f
+allow|echo unlock > f
+allow|echo "bw unlock > f"
+allow|printf '%s\n' 'bw unlock --raw > f'
+allow|git commit -m "fix: bw unlock --raw > file is refused" > out.txt
+allow|grep -n 'bw unlock' notes.md > hits.txt
+allow|ssh host 'bw unlock --raw > f'
+allow|cat <<'EOF' > notes.md<NL>bw unlock --raw > f<NL>EOF
+# the lead's vault helpers: key-create, note-from-file, note-prepend (their command shapes only): no unlock, every
+# CLI stage writes into a pipe or a $( ); a pipeline whose last stage writes a file, and create/edit to a file, ALLOW
+allow|n=$(bw list items --search "$name" | jq --arg n "$name" '[.[]|select(.name==$n)]|length')
+allow|openssl rand -hex 32 \<NL>  | jq -R --arg n "$name" '{type:2, secureNote:{type:0}, name:$n, notes:.}' \<NL>  | bw encode \<NL>  | bw create item \<NL>  | jq -r '"\(.id) \(.name)"'
+allow|existing=$(bw list items --search "$name" | jq -r --arg n "$name" '[.[]|select(.name==$n)]|length')
+allow|bw get template item \<NL>  | jq --arg n "$name" --arg c "$content" '.type=2 | .name=$n | .notes=$c' \<NL>  | bw encode \<NL>  | bw create item \<NL>  | jq -r '.id'
+allow|bw get item "$id" \<NL>  | jq --arg l "$line" '.notes = ($l + "\n" + (.notes // ""))' \<NL>  | bw encode \<NL>  | bw edit item "$id" \<NL>  | jq -r '"marked: \(.name) rev=\(.revisionDate)"'
+allow|bw get template item | jq '.name=$n' | bw encode | bw create item | jq -r '.id' > out
+allow|bw get template item \<NL>  | jq '.name=$n' \<NL>  | bw encode \<NL>  | bw create item \<NL>  | jq -r '.id' > out
+allow|bw create item > f
+allow|bw get item "$id" | jq '.' | bw encode | bw edit item "$id" > f
+# an alias defined in the text, used with stdout on a file: refuse mode follows it as the trip side does (merge of #34 into the walker)
+refuse|alias u='bw unlock --raw'<NL>u > f
+allow|alias s='bw status'<NL>s > f
