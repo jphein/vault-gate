@@ -3,10 +3,15 @@
 # stubs for loginctl (no seat0 session), bw (locked), ssh (canned idle/lock per desktop), tmux and ask.
 #   tests/run.sh
 set -uo pipefail
+umask 022   # the scripts ignore a config others can write
 R="$(cd "$(dirname "$0")/.." && pwd)"; fails=0
 bad() { echo "FAIL: $*"; fails=$((fails+1)); }; ok() { echo "ok:   $*"; }
 python3 -I "$R/vault-gate-match.py" --test "$R/tests/match-fixtures.txt" | tail -1 | grep -q '^0 failure' && ok "matcher fixtures" || bad "matcher fixtures"
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p "$T/bin" "$T/run"; chmod 700 "$T/run"
+bash "$R/tests/test-match-misses.sh" >/dev/null && ok "matcher misses (shell options, find -exec, functions, aliases)" || bad "matcher misses"
+# the scripts refuse a runtime dir under a directory others can write (a sticky /tmp included), so the fake runtime dirs
+# live in the real runtime dir, or HOME, as tests/install.sh's do; TMPRT is the /tmp case the scripts must refuse
+T=$(mktemp -d "${XDG_RUNTIME_DIR:-$HOME}/vg-run.XXXXXX"); TMPRT=$(mktemp -d /tmp/vg-rt.XXXXXX)
+trap 'rm -rf "${T:?}" "${TMPRT:?}"' EXIT; mkdir -p "$T/bin" "$T/run" "$TMPRT/run" "$TMPRT/vlrun"; chmod 700 "$T/run" "$TMPRT/run" "$TMPRT/vlrun"
 # Explicit verdict: the matcher's LAST act prints exactly TRIP (exit 0) or PASS (exit 1) on stdout, so a caller can
 # require the word as well as the exit code.
 verdict() { # label, want-rc, want-stdout (exact bytes; '' = nothing), then the matcher's argv (stdin from $VIN)
@@ -217,7 +222,7 @@ out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_
 [ $rc -eq 2 ] && [ ! -f "$T/run/bw-session-token" ] && grep -q "Cached token is locked" <<<"$out" && grep -q "VAULT: Unlock window opened on" <<<"$out" && ! grep -q "DRY-RUN" <<<"$out" \
   && ok "VAULT_GATE_DRY_RUN in a hook-shaped call changes nothing: token cleared, window opened, blocked" || bad "env dry run honoured: rc=$rc token=$([ -f "$T/run/bw-session-token" ] && echo kept || echo cleared) out=$(tr '\n' ' ' <<<"$out" | cut -c1-300)"
 rm -rf "$T/run/vault-gate.remote-open"
-# Nor can the config file: it is sourced after the flag is set, and the flag is readonly.
+# Nor can the config file: it is read as data, only for its known keys, and the flag is readonly.
 mkdir -p "$T/.config/vault-gate"; printf 'VG_DRY_RUN=1\nDRY_RUN=1\n' > "$T/.config/vault-gate/config"
 printf 'tok-12-42' > "$T/run/bw-session-token"; chmod 600 "$T/run/bw-session-token"
 out=$(printf '%s' '{"tool_input":{"command":"bw status"}}' | run env VAULT_GATE_MAX_WAIT=1); rc=$?
@@ -298,6 +303,42 @@ for c in hangclear slowcli; do
     && ok "a poll's $c is bounded by the time left: MAX_WAIT=3, ended in ${el}s" \
     || bad "a poll's $c ran past the deadline: took ${el}s (limit $lim) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 done
+# The stale-token clear in the wait is bounded by the time left when EACH of its keyring calls starts, not by one
+# reading taken before its lock (xreview r1 on #38): a lock wait (up to 5 s) and a slow lookup that still finds the
+# stale token used to leave the clear the whole earlier reading, so one poll ran about LEFT + 7 s past the deadline,
+# not the 14 s last-poll term install.sh derives the hook timeout from. Here the first lookup in the wait holds the
+# token lock 4 s, the clear's own lookup takes 18 s and finds the stale token, the clear hangs 60 s, MAX_WAIT=24.
+# From that first poll the gate must end within MAX_WAIT + the term (24 + 14 = 38). One reading: about
+# 4 + 18 + (24 + 1) + 1 = 48 s; recomputed: about 24 + 1 + 1. The lookup before the wait finds nothing, so nothing
+# runs unbounded before it.
+LC="$T/lateclear"; mkdir -p "$LC"; rm -f "$LC/n" "$LC/t2" "$LC/cleared"
+cat > "$LC/secret-tool" <<S
+#!/bin/sh
+case "\$1" in
+  lookup) n=\$(( \$(cat "$LC/n" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "$LC/n"
+    case "\$n" in
+      1) exit 1 ;;
+      2) date +%s > "$LC/t2"; flock "$T/run/vault-gate.tokenlock" sleep 4 </dev/null >/dev/null 2>&1 & sleep 0.5; echo stale-tok; exit 0 ;;
+      3) sleep 18; echo stale-tok; exit 0 ;;
+      *) exit 1 ;;
+    esac ;;
+  clear) echo clear >> "$LC/cleared"; sleep 60; exit 0 ;;
+  store) cat >/dev/null; exit 1 ;;
+esac
+exit 1
+S
+printf '#!/bin/sh\necho %s\n' "'{\"status\":\"locked\"}'" > "$LC/bw"; chmod +x "$LC/secret-tool" "$LC/bw"
+lc_term=$(sed -n 's/^# *\([0-9][0-9]*\)  vault-gate\.sh: the last poll.*/\1/p' "$R/install.sh")
+rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"; rm -f "$T/run/bw-session-token"
+out=$(run env PATH="$LC:$T/bin:$PATH" VAULT_GATE_BW="$LC/bw" VAULT_GATE_MAX_WAIT=24); rc=$?; e1=$(date +%s)
+el=$(( e1 - $(cat "$LC/t2" 2>/dev/null || echo "$e1") ))
+if [ -z "$lc_term" ] || [ ! -s "$LC/t2" ] || [ ! -s "$LC/cleared" ]; then
+  bad "late clear: the test did not run its path (term '${lc_term}', first poll $([ -s "$LC/t2" ] && echo seen || echo missing), clear $([ -s "$LC/cleared" ] && echo reached || echo 'not reached')) out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+elif [ $rc -eq 2 ] && grep -q "timed out after 24s" <<<"$out" && [ "$el" -le $(( 24 + lc_term )) ]; then
+  ok "a slow stale-token clear is bounded by the time left at each call: lock 4 s, lookup 18 s, MAX_WAIT=24, ended ${el}s after the first poll (limit $(( 24 + lc_term )))"
+else
+  bad "a slow stale-token clear ran past the deadline + ${lc_term} s: ${el}s after the first poll (limit $(( 24 + lc_term ))) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+fi
 # A clock reading that is not a number blocks (exit 2, one line), never shell arithmetic: a garbage uptime file, and
 # a missing one with a date that prints nothing.
 printf 'garbage 1\n' > "$T/uptime-bad"; mkdir -p "$T/nodate"; printf '#!/bin/sh\nexit 1\n' > "$T/nodate/date"; chmod +x "$T/nodate/date"
@@ -326,6 +367,14 @@ rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"
 chmod 755 "$T/run"; out=$(rundry env); rc=$?
 grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && ok "a runtime dir that is not 0700 is refused" || bad "runtime dir check: rc=$rc out=$out"
 chmod 700 "$T/run"
+# every directory from / down to the runtime dir (#36 r2 #3): a 0700 dir of ours is still refused under a parent others
+# can write, through a linked ancestor, or under the sticky /tmp, and nothing is written there
+mkdir -m 775 "$T/gwp"; mkdir -m 700 "$T/gwp/run"; out=$(rundry env XDG_RUNTIME_DIR="$T/gwp/run"); rc=$?
+grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && [ -z "$(ls -A "$T/gwp/run")" ] && ok "a 0700 runtime dir under a group-writable parent is refused" || bad "gate gw parent: rc=$rc out=$out"
+mkdir -p "$T/realp/run"; chmod 700 "$T/realp/run"; ln -s "$T/realp" "$T/linkp"; out=$(rundry env XDG_RUNTIME_DIR="$T/linkp/run"); rc=$?
+grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && [ -z "$(ls -A "$T/realp/run")" ] && ok "a runtime dir reached through a linked ancestor is refused" || bad "gate linked ancestor: rc=$rc out=$out"
+out=$(rundry env XDG_RUNTIME_DIR="$TMPRT/run"); rc=$?
+grep -q "BLOCKED: .* not a private (0700, mine) runtime dir" <<<"$out" && [ $rc -eq 2 ] && [ -z "$(ls -A "$TMPRT/run")" ] && ok "a runtime dir under the sticky /tmp is refused" || bad "gate /tmp: rc=$rc out=$out"
 # lane hosts never unlock (2026-11-17 serialhub: no vault CLI, an unlock window opened locally, its script failed, and
 # the gate reported "too many wrong passwords"): no CLI, or a host config marking it a lane host → refuse at once, no
 # window, no card, and say where secrets come from instead
@@ -380,6 +429,8 @@ sed -i '/^LANE_HOST=1$/d' "$T/vl/.config/vault-gate/config"
   && ok "vault-login on a merely locked vault: status first, no config, no login (the real CLI refuses config while logged in)" || bad "vl locked: rc=$rc out=$out log=$(tr '\n' ' ' < "$T/vl/cli.log")"
 chmod 755 "$T/vl/run"; out=$(vl env FAKE_STATUS=unauthenticated); rc=$?; chmod 700 "$T/vl/run"
 [ $rc -eq 2 ] && grep -q "not a private (0700, mine) runtime dir" <<<"$out" && ok "vault-login refuses a runtime dir that is not 0700" || bad "vl 0700: rc=$rc out=$out"
+: > "$T/vl/cli.log"; out=$(vl env FAKE_STATUS=unauthenticated XDG_RUNTIME_DIR="$TMPRT/vlrun"); rc=$?
+[ $rc -eq 2 ] && grep -q "not a private (0700, mine) runtime dir" <<<"$out" && [ ! -s "$T/vl/cli.log" ] && [ -z "$(ls -A "$TMPRT/vlrun")" ] && ok "vault-login refuses a runtime dir under the sticky /tmp, the CLI untouched" || bad "vl /tmp: rc=$rc out=$out"
 # the login path with the stub keyring (stores nothing): the read-back fails, so the token lands in a 0600 file;
 # verify and sync run WITH the new session
 rm -f "$T/vl/run/bw-session-token"; : > "$T/vl/cli.log"
@@ -773,5 +824,9 @@ out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x VAULT_
 # vault-unlock-inline.sh (the no-tmux fallback): its own file, every case through a pty
 bash "$R/tests/unlock-inline.sh" > "$T/unlock-inline.out" 2>&1 && ok "unlock-inline: $(grep -c '^ok:' "$T/unlock-inline.out") cases ALL PASS (tests/unlock-inline.sh)" \
   || { bad "unlock-inline: $(grep -c '^FAIL' "$T/unlock-inline.out") failing (tests/unlock-inline.sh)"; grep '^FAIL' "$T/unlock-inline.out" | head -5; }
+
+# install.sh / uninstall.sh: its own file (temp HOME and checkout; executes neither the CLI nor the wrapper)
+bash "$R/tests/install.sh" > "$T/install.out" 2>&1 && ok "install: $(grep -c '^ok:' "$T/install.out") cases ALL PASS (tests/install.sh)" \
+  || { bad "install: tests/install.sh fails"; grep '^FAIL' "$T/install.out" | head -5; }
 
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

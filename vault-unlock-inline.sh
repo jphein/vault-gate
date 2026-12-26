@@ -1,4 +1,18 @@
-#!/bin/bash
+#!/bin/bash -p
+# >>> clean_start (the same text in bw-wrapper.sh, vault-gate.sh, vault-unlock.sh, vault-unlock-inline.sh and
+# vault-login.sh; tests/install.sh compares them)
+# Started as bash -p (the #! line, or the hook), this bash read no BASH_ENV or ENV file and took no shell option or
+# function from the environment. bash -p still hands those on to whatever it starts (an unlock window's bash, where the
+# master password is typed), so when any is there this script starts over without them.
+__vg_drop=()
+if [ -r "/proc/$$/environ" ]; then
+    while IFS= read -r -d '' __vg_e; do
+        case "${__vg_e%%=*}" in BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_XTRACEFD|PS4|BASH_FUNC_*) __vg_drop+=(-u "${__vg_e%%=*}") ;; esac
+    done < "/proc/$$/environ"
+fi
+if [ "${#__vg_drop[@]}" -gt 0 ]; then exec /usr/bin/env "${__vg_drop[@]}" /bin/bash -p "$0" "$@"; fi
+unset __vg_drop __vg_e
+# <<< clean_start
 # vault-unlock-inline.sh: the fallback unlock for a headless host WITHOUT tmux, run inside a terminal that ssh'd in
 # with a PTY (ssh -t <host> bash vault-unlock-inline.sh). JP types the master password here. Writes the session
 # token where the wrapper reads it: $XDG_RUNTIME_DIR/bw-session-token (mode 600). From Sen's working script of

@@ -14,7 +14,8 @@ A Claude Code hook that auto-unlocks your Vaultwarden vault when a `bw` command 
 - **Don't redirect `bw unlock --raw > file`.** Swallows the password prompt. Use `bw unlock` with `tee` to capture output while keeping the PTY. Mechanism (Flow 8e17a741, 2026-12-19): `bw-wrapper.sh` refuses (exit 2, the rule and the tee form) an `unlock` whose fd 1 is a regular file, at run time; `vault-gate-match.py --refuse` is the parse-time answer (fixtures `refuse|`/`allow|` in `tests/match-fixtures.txt`, wrapper cases in `tests/run.sh`). Gaps: a call by the CLI's absolute path (`~/.npm-global/bin/bw unlock > f`) bypasses the wrapper, and `--refuse` is not wired into the PreToolUse hook line yet (a claude-config change, pending). Scope: this is a regular-file guard against the redirect that swallows the prompt, not a guard against every way to keep the key: a pipe to a process that saves it (`| tee f`, a FIFO reader) runs by design. The matcher applies a command's redirects in order and follows descriptor copies (`3>f 1>&3`, `2>f 1>&2`; an fd it never saw opened counts as a file), a group's own redirect (`( … ) >f`, `{ …; } >f`), and `exec >f` / `exec 5>f` for the rest of the command text; a `$( )` reaches a file only through the stage that holds it; a parse failure refuses whenever the word unlock and a `>` both appear (xreview r1 on PR 33).
 - **Idempotency matters.** `install.sh` and `uninstall.sh` must be safe to re-run.
 - **Hooks can't mutate the next process's env.** PreToolUse hooks gate (exit 0 / 2) but cannot inject `BW_SESSION` into the subsequent `bw` call. That's why `bw-wrapper.sh` exists: a `~/.local/bin/bw` PATH shim that reads the cached token and exports `BW_SESSION` before exec'ing the real bw. Don't try to "fix" this by writing exports into `.bashrc` — Claude Code's Bash tool runs non-interactive non-login shells and won't source it.
-- **Don't clobber a non-symlink `~/.local/bin/bw`.** If a user has their own `bw` shim there, leave it; print a warning. The check is `[ -L "$target" ] && [ "$(readlink "$target")" = "$src" ]`.
+- **Don't clobber a non-symlink `~/.local/bin/bw`.** If a user has their own `bw` shim there, leave it; print a warning. The check is `[ -L "$target" ] && [ "$(readlink "$target")" = "$installed" ]`.
+- **The wrapper is installed as a copy** (`~/.local/lib/vault-gate/bw`, row 9f3cb285), verified against the installing commit, never linked into the checkout: the checkout is in a synced tree. A change to `bw-wrapper.sh` takes effect only after `install.sh`. Test: `tests/install.sh`.
 
 ## Testing
 
@@ -75,7 +76,7 @@ subcommands run), and `tests/perturb-unlock-redirect.sh`, which mutates the chec
   - **warn** when the entry is not locked, or the lock was busy past 30 s.
 
   It reads key names and the presence of the active account id, never a value. A host without the CLI writes no line.
-- Deploy order on a vault host: `cli-lock.sh install`, then link and enable the timer. Never during a re-login.
+- Deploy order on a vault host: `cli-lock.sh install`, then `install.sh` (it installs the checked copies and the units; nothing runs from the checkout), then `systemctl --user enable --now vault-cli-state.timer`. Never during a re-login.
 
 ## Don't
 
@@ -86,3 +87,27 @@ subcommands run), and `tests/perturb-unlock-redirect.sh`, which mutates the chec
 - **Headless means "no seat0 graphical session" (loginctl), never "no gnome-shell"**: familiar's lane compositor is a headless gnome-shell. Test the headless path with `tests/run.sh` (stubs) and `vault-gate.sh --dry-run` (an argument only, never the environment or the config: the hook passes none; it still writes the log and lock state); never open a real window from a test.
 - **The hook matcher is `vault-gate-match.py`**, not a grep; add a fixture for every new tripping/non-tripping shape before changing it.
 
+
+## Borg census (`borg-census.sh`)
+
+What the backup host's Borg archives hold, without opening one: `sudo ./borg-census.sh names` (archive, time, original
+and deduplicated bytes) or `sudo ./borg-census.sh count` (per archive, the count and total bytes of copies of the palace
+database: dumps under the backups dir, and the Postgres data dir it lived in on this host until 2026-05). The pattern is
+a constant in the script; any other argument (a path, a pattern, an
+archive name, a flag, `extract`) is refused with exit 22 before borg runs. Listings are read as JSON lines, and only two
+numbers per archive are printed, only after every borg call and parser exited 0 (a failure, a warning or a partial
+listing prints nothing on stdout); borg's own stderr is dropped. The repository and passphrase come from the backup
+script's two `export` lines (`BORG_ENV_SCRIPT`, default `/usr/local/bin/borg-backup.sh`), read as text, never executed,
+in a strict form (bare, 'single' or "double" quoted, with no dollar sign, backquote or backslash, and a bare value with
+no tilde, brace or glob character), and only from the script's leading block: comments, blank lines, `set` with -e, -u
+or -o pipefail, and assignments whose whole value is one literal in that form. The block ends at its first other line,
+and any later non-comment line containing the literal text `BORG_` exits 3 (a textual grammar, not bash's). Stated
+bound: the backup script is root-owned config under the operator's control, and census does not model what bash does
+with it, so a script whose shell would set other values makes census use a stale or wrong one: borg fails, or lists
+another repository it can open and census exits 0 with plausible names and counts (zero included), so a clean run
+does not prove which repository was read. Census never prints the two values or an entry path on purpose, but it
+prints repository-supplied archive names and times. They go into
+each borg call's own environment only: not into argv, output, a trace, the parsers' environment or ionice and nice
+(the script lowers its own priority, `ionice -c3` and `renice 15`, which borg inherits; allexport is turned off first).
+Root, or the same user, can still read them from the running borg's /proc environ. Tests: the census test in `tests/` (a stub borg, a recording python3, a fake passphrase built
+at run time).

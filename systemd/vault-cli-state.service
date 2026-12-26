@@ -3,6 +3,6 @@ Description=CHECK vault-cli-state: the vault CLI's state was not wiped, and its 
 
 [Service]
 Type=oneshot
-# the repo checkout this unit is installed from; check-cli-state.sh writes ~/.local/state/checks/vault-cli-state.line
-ExecStart=/usr/bin/bash %h/Projects/vault-gate/check-cli-state.sh
+# install.sh copies this unit and the checked copy it runs; check-cli-state.sh writes ~/.local/state/checks/vault-cli-state.line
+ExecStart=/usr/bin/bash %h/.local/lib/vault-gate/check-cli-state.sh
 Nice=10

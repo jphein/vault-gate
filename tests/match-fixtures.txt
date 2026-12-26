@@ -16,6 +16,7 @@ trip|timeout 10 bw status
 trip|~/.npm-global/bin/bw status
 trip|"$HOME/.npm-global/bin/bw" status
 trip|/home/jp/.local/bin/bw get item x
+trip|/home/jp/.local/lib/vault-gate/bw get item x
 trip|bash -c 'bw get password x'
 trip|sh -c "bw status"
 trip|eval "bw status"

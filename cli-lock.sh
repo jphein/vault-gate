@@ -84,7 +84,8 @@ else
 fi'
 
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }   # POSIX single-quoting
-has_lock() { [ -f "$ENTRY" ] && [ ! -L "$ENTRY" ] && grep -qF "$MARK" "$ENTRY"; }
+owned() { local o; o="$(stat -c %u -- "$1")" && { [ "$o" = 0 ] || [ "$o" = "$(id -u)" ]; }; }
+has_lock() { [ -f "$ENTRY" ] && [ ! -L "$ENTRY" ] && owned "$ENTRY" && grep -qF "$MARK" "$ENTRY"; }
 
 case "${1:-}" in
 check)
