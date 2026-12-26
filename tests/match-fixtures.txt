@@ -226,3 +226,6 @@ allow|bw get template item | jq '.name=$n' | bw encode | bw create item | jq -r 
 allow|bw get template item \<NL>  | jq '.name=$n' \<NL>  | bw encode \<NL>  | bw create item \<NL>  | jq -r '.id' > out
 allow|bw create item > f
 allow|bw get item "$id" | jq '.' | bw encode | bw edit item "$id" > f
+# an alias defined in the text, used with stdout on a file: refuse mode follows it as the trip side does (merge of #34 into the walker)
+refuse|alias u='bw unlock --raw'<NL>u > f
+allow|alias s='bw status'<NL>s > f
