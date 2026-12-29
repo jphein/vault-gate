@@ -817,6 +817,10 @@ out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x VAULT_
 bash "$R/tests/unlock-inline.sh" > "$T/unlock-inline.out" 2>&1 && ok "unlock-inline: $(grep -c '^ok:' "$T/unlock-inline.out") cases ALL PASS (tests/unlock-inline.sh)" \
   || { bad "unlock-inline: $(grep -c '^FAIL' "$T/unlock-inline.out") failing (tests/unlock-inline.sh)"; grep '^FAIL' "$T/unlock-inline.out" | head -5; }
 
+# every step bounded, and a cut step fails closed (vault-gate #40): its own file, one stub held per row
+bash "$R/tests/bounds.sh" > "$T/bounds.out" 2>&1 && ok "bounds: $(grep -c '^ok:' "$T/bounds.out") cases ALL PASS (tests/bounds.sh)" \
+  || { bad "bounds: $(grep -c '^FAIL' "$T/bounds.out") failing (tests/bounds.sh)"; grep '^FAIL' "$T/bounds.out" | head -12; }
+
 # install.sh / uninstall.sh: its own file (temp HOME and checkout; executes neither the CLI nor the wrapper)
 bash "$R/tests/install.sh" > "$T/install.out" 2>&1 && ok "install: $(grep -c '^ok:' "$T/install.out") cases ALL PASS (tests/install.sh)" \
   || { bad "install: tests/install.sh fails"; grep '^FAIL' "$T/install.out" | head -5; }

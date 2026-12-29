@@ -777,6 +777,44 @@ for held in stderr stdout; do
   done
 done
 unset HSH; cp "$T/matcher.real" "$(L)/vault-gate-match.py"
+# vault-gate #40: cat (the hook's input) and jq run under an absolute timeout too, and a cut or dead one BLOCKS (exit 2):
+# never exit 0, never the gate's answer. Unbounded, a stdin held open kept the hook waiting with no limit; a jq killed
+# by a signal read as "input jq cannot read" and handed the decision to the gate.
+c_ck="$(sed -n 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/cat).*|\1|p' <<<"$HOOKCMD")"
+c_ct="$(sed -n 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/cat).*|\1|p' <<<"$HOOKCMD")"
+c_jk="$(sed -n 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/jq .*|\1|p' <<<"$HOOKCMD")"
+c_jt="$(sed -n 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/jq .*|\1|p' <<<"$HOOKCMD")"
+check "hook: cat and jq each run under an absolute timeout (cat ${c_ct:-?}+${c_ck:-?} s, jq ${c_jt:-?}+${c_jk:-?} s)" '[ -n "$c_ck" ] && [ -n "$c_ct" ] && [ -n "$c_jk" ] && [ -n "$c_jt" ]'
+# stdin held open 30 s after a whole input (a no-match command): the writer marks that the hook opened its input first
+rm -f "$T/hold.in"; mkfifo "$T/hold.in"
+for HSH in /bin/sh /bin/bash; do
+  rm -f "$T/hit.stdin" "$T/gate.calls"
+  ( exec > "$T/hold.in"; : > "$T/hit.stdin"; printf '%s' "$LS"; exec /usr/bin/sleep 30 ) & wp=$!
+  s0="$(date +%s%N)"; env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" GATE_RC=0 "$HSH" -c "$HOOKCMD" < "$T/hold.in" > "$T/hook.out" 2>&1; RC=$?
+  el=$(( ($(date +%s%N) - s0) / 1000000 )); kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+  check "hook ($HSH): stdin held open 30 s: blocked (exit 2), the gate not run, said so, in $el ms (bound ${c_ct:-0}+${c_ck:-0} s + 2)" \
+    '[ -e "$T/hit.stdin" ] && [ $RC -eq 2 ] && [ ! -e "$T/gate.calls" ] && grep -q "BLOCKED: vault-gate: the hook input did not end" "$T/hook.out" && [ "$el" -lt $(( (${c_ct:-0} + ${c_ck:-0} + 2) * 1000 )) ]'
+done
+rm -f "$T/hold.in"
+# jq cut (held 30 s) or killed by a signal: the same line with /usr/bin/jq pointed at a stub (/usr/bin/jq itself cannot be
+# replaced); the stub marks that it ran first. A jq that only rejects its input (exit 5) still hands over to the gate.
+HJ="${HOOKCMD//\/usr\/bin\/jq /$T/jqstub }"
+check "hook: the jq rows run the hook's own line with only jq swapped for a stub" '[ "$HJ" != "$HOOKCMD" ] && [ "${HJ//$T\/jqstub /\/usr\/bin\/jq }" = "$HOOKCMD" ]'
+for jm in hold term reject; do
+  printf '#!/bin/sh\n: > "%s/hit.jq"\ncase %s in hold) exec /usr/bin/sleep 30 ;; term) kill -TERM $$ ;; reject) exit 5 ;; esac\n' "$T" "$jm" > "$T/jqstub"; chmod 755 "$T/jqstub"
+  for HSH in /bin/sh /bin/bash; do
+    rm -f "$T/hit.jq" "$T/gate.calls"; s0="$(date +%s%N)"
+    printf '%s' "$LS" | env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" GATE_RC=0 "$HSH" -c "$HJ" > "$T/hook.out" 2>&1; RC=$?
+    el=$(( ($(date +%s%N) - s0) / 1000000 ))
+    if [ "$jm" = reject ]; then
+      check "hook ($HSH): jq rejects the input (exit 5): the gate decides, as before" '[ -e "$T/hit.jq" ] && [ -e "$T/gate.calls" ] && [ $RC -eq 0 ] && grep -q "matcher failed (rc 99)" "$T/hook.out"'
+    else
+      check "hook ($HSH): jq $jm: blocked (exit 2), the gate not run, said so, in $el ms (bound ${c_jt:-0}+${c_jk:-0} s + 2)" \
+        '[ -e "$T/hit.jq" ] && [ $RC -eq 2 ] && [ ! -e "$T/gate.calls" ] && grep -q "BLOCKED: vault-gate: jq was cut or killed" "$T/hook.out" && [ "$el" -lt $(( (${c_jt:-0} + ${c_jk:-0} + 2) * 1000 )) ]'
+    fi
+  done
+done
+unset HSH; rm -f "$T/jqstub"
 mv "$(L)/vault-gate.sh" "$T/gate.off"; hook "$CLI"
 check "hook: the gate missing: blocked with exit 2, said so" '[ $RC -eq 2 ] && grep -q "BLOCKED: vault-gate: .*missing" "$T/hook.out"'
 
@@ -1331,13 +1369,29 @@ d_tt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\)
 d_wk="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/wc .*|\1|p')"
 d_wt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/wc .*|\1|p')"
 d_st="$(num "$R/vault-gate.sh" 's/^STATUS_TIMEOUT_CAP=\([0-9][0-9]*\)$/\1/p')"
-d_cw="$(num "$R/vault-gate.sh" 's/^ *flock -w \([0-9][0-9]*\) 8 || exit 0$/\1/p')"
+d_cw="$(num "$R/vault-gate.sh" 's/^ *flock -w \([0-9][0-9]*\) 8 || exit 75$/\1/p')"
 d_lw="$(num "$R/vault-gate.sh" 's/^if ! flock -w \([0-9][0-9]*\) 9; then$/\1/p')"
 d_pc="$(num "$R/vault-gate.sh" 's/.*"\$SSH" -o BatchMode=yes -o ConnectTimeout=\([0-9][0-9]*\) "\$h".*/\1/p')"
 d_nd="$(num "$R/vault-gate.sh" 's/^DESKTOPS_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_oc="$(num "$R/vault-gate.sh" 's/.*"\$SSH" -o BatchMode=yes -o ConnectTimeout=\([0-9][0-9]*\) "\$desk".*/\1/p')"
 d_mw="$(num "$R/vault-gate.sh" 's/^MAX_WAIT_CAP=\([0-9][0-9]*\)$/\1/p')"
 d_pi="$(num "$R/vault-gate.sh" 's/^POLL_INTERVAL=\([0-9][0-9]*\)$/\1/p')"
+# vault-gate #40: the steps that had no bound (the hook's cat and jq; the gate's first keyring lookup, pre-wait clear,
+# loginctl, the ssh commands once connected, ask add)
+d_hck="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/cat).*|\1|p')"
+d_hct="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/cat).*|\1|p')"
+d_hjk="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k \([0-9][0-9]*\) [0-9][0-9]* /usr/bin/jq .*|\1|p')"
+d_hjt="$(num "$R/install.sh" 's|.*/usr/bin/timeout -k [0-9][0-9]* \([0-9][0-9]*\) /usr/bin/jq .*|\1|p')"
+d_rb="$(num "$R/vault-gate.sh" 's/^READ_BOUND=\([0-9][0-9]*\)$/\1/p')"
+d_cb="$(num "$R/vault-gate.sh" 's/^CLEAR_BOUND=\([0-9][0-9]*\)$/\1/p')"
+d_sb="$(num "$R/vault-gate.sh" 's/^SEATS_BOUND=\([0-9][0-9]*\)$/\1/p')"
+d_pb="$(num "$R/vault-gate.sh" 's/^PROBE_BOUND=\([0-9][0-9]*\)$/\1/p')"
+d_ob="$(num "$R/vault-gate.sh" 's/^OPEN_BOUND=\([0-9][0-9]*\)$/\1/p')"
+d_ab="$(num "$R/vault-gate.sh" 's/^ASK_BOUND=\([0-9][0-9]*\)$/\1/p')"
+check "the derivation reads the bounds of the steps #40 bounded (hook cat and jq; first lookup, pre-wait clear, loginctl, probe, open, ask)" \
+  '[ -n "$d_hck" ] && [ -n "$d_hct" ] && [ -n "$d_hjk" ] && [ -n "$d_hjt" ] && [ -n "$d_rb" ] && [ -n "$d_cb" ] && [ -n "$d_sb" ] && [ -n "$d_pb" ] && [ -n "$d_ob" ] && [ -n "$d_ab" ]'
+check "a whole-ssh bound outlasts its ConnectTimeout (probe $d_pb > $d_pc, open $d_ob > $d_oc): the connect is never cut by it" \
+  '[ "${d_pb:-0}" -gt "${d_pc:-0}" ] && [ "${d_ob:-0}" -gt "${d_oc:-0}" ]'
 check "the derivation reads every constant it rests on from the sources (matcher, tr, wc, status, both locks, ssh, desktops, wait, poll)" \
   '[ -n "$d_mk" ] && [ -n "$d_mt" ] && [ -n "$d_tk" ] && [ -n "$d_tt" ] && [ -n "$d_wk" ] && [ -n "$d_wt" ] && [ -n "$d_st" ] && [ -n "$d_cw" ] && [ -n "$d_lw" ] && [ -n "$d_pc" ] && [ "${d_nd:-0}" -ge 1 ] && [ -n "$d_oc" ] && [ -n "$d_mw" ] && [ -n "$d_pi" ]'
 check "tr and wc are cut only after the matcher's own bound ($((d_mt + d_mk)) s): a slow matcher is never cut by them" \
@@ -1345,8 +1399,13 @@ check "tr and wc are cut only after the matcher's own bound ($((d_mt + d_mk)) s)
 # the matcher's answer (matcher, tr and wc run at once: the longest) + cached-token status + stale-token clear (its lock)
 # + fresh status + launch lock + desktop probes + window open + the wait + the last poll past the deadline (with
 # LEFT=1: keyring 1+1, status 1+1, clear lock + 2 x (1+1), sleep)
+# #40: + the hook's cat and jq before the matcher; the first lookup (bound + kill); the pre-wait clear (its lock wait or
+# its deadline, the longer, + 2 x (1+1) for the call crossing it and the one after); loginctl (deadline + 1+1); each
+# probe and the open as a whole (bound + kill, replacing the connect timeouts); ask add (bound + kill)
 d_ans=$(( d_mt + d_mk )); for x in $(( d_tt + d_tk )) $(( d_wt + d_wk )); do [ "$x" -gt "$d_ans" ] && d_ans=$x; done
-bound=$(( d_ans + (d_st + 1) + d_cw + (d_st + 1) + d_lw + d_nd * d_pc + d_oc + d_mw + (2 + 2 + d_cw + 4 + d_pi) ))
+d_clr=$d_cw; [ "${d_cb:-0}" -gt "${d_clr:-0}" ] && d_clr=$d_cb
+bound=$(( (d_hct + d_hck) + (d_hjt + d_hjk) + d_ans + (d_rb + 1) + (d_st + 1) + (d_clr + 4) + (d_st + 1) + d_lw + (d_sb + 2) \
+          + d_nd * (d_pb + 1) + (d_ob + 1) + (d_ab + 1) + d_mw + (2 + 2 + d_cw + 4 + d_pi) ))
 check "install.sh states the same derived bound (HOOK_WAIT_BOUND=$bound)" 'grep -qx "HOOK_WAIT_BOUND=$bound" "$R/install.sh"'
 newhome r9ht; hooked
 ht="$(jq -r '[.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]? | select((.command // "") | contains("vault-gate")) | .timeout] | if length == 1 then .[0] else "n=\(length)" end' "$H/.claude/settings.json" 2>/dev/null)"
