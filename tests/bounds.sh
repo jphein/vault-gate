@@ -174,7 +174,7 @@ else bad "open held: rc=$rc ${el}s (limit ${lim}s) out=$(flat)"; fi
 # 9. ask add hangs: the card is unfiled (said, and logged with the cut), the gate still blocks at the wait
 gate env HOLD_WHAT=ask; lim=$(( B_ASK + 1 + SLACK ))
 if [ ! -e "$T/hit.ask" ]; then bad "ask held: the stub was never reached (out=$(flat))"
-elif [ "$rc" -eq 2 ] && grep -q "card unfiled" <<<"$out" && grep -q "card unfiled (rc 12[4-9]\|card unfiled (rc 137" "$T/run/vault-gate.log" 2>/dev/null && [ "$el" -le "$lim" ]; then
+elif [ "$rc" -eq 2 ] && grep -q "card unfiled" <<<"$out" && grep -qE "card unfiled: ask add said: .*\(rc (124|137)\)$" "$T/run/vault-gate.log" 2>/dev/null && [ "$el" -le "$lim" ]; then
   ok "ask add held ${HOLD}s: card unfiled, the cut in the log, blocked, ${el}s (limit ${lim}s)"
 else bad "ask held: rc=$rc ${el}s (limit ${lim}s) log=$(grep 'card unfiled' "$T/run/vault-gate.log" 2>/dev/null | tail -1 | cut -c1-160) out=$(flat)"; fi
 
