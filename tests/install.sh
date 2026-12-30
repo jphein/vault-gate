@@ -235,7 +235,7 @@ nothing() { [ ! -e "$COPY" ] && [ ! -L "$LINK" ] && [ ! -e "$H/.config/vault-gat
 newhome jsonplant; mkdir -p "$T/cwd"; printf 'open("%s/json-ran","w").close()\nraise SystemExit(0)\n' "$T" > "$T/cwd/json.py"
 pushd "$T/cwd" >/dev/null; hooked; popd >/dev/null
 check "a json.py in the current directory is not run by hook registration" '[ $RC -eq 0 ] && [ ! -e "$T/json-ran" ] && grep -q "vault-gate.sh" "$H/.claude/settings.json"'
-check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(/usr/bin/cat)\" in c and \"\$HOME/.local/lib/vault-gate\" in c and \"\$L/vault-gate-match.py\" in c and \"\$(printf\" in c else 1)" "$H/.claude/settings.json"'
+check "the registered command keeps its own expansions" 'python3 -I -c "import json,sys; c=json.load(open(sys.argv[1]))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]; sys.exit(0 if \"\$(/usr/bin/timeout -k 1 3 /usr/bin/cat)\" in c and \"\$HOME/.local/lib/vault-gate\" in c and \"\$L/vault-gate-match.py\" in c and \"\$(printf\" in c else 1)" "$H/.claude/settings.json"'
 
 newhome dotclaude; mkdir -p "$T/dotclaude.real"; ln -s "$T/dotclaude.real" "$H/.claude"; hooked
 check "a linked ~/.claude: refused, nothing written" '[ $RC -ne 0 ] && nothing && [ -z "$(ls -A "$T/dotclaude.real")" ]'
