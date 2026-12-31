@@ -25,12 +25,13 @@ import os, re, shlex, sys
 
 # wrappers: short options that take an operand, and long options that take an operand (without "=")
 WRAPPERS = {
-    "sudo": ("ugCDhprtTU", {"--user", "--group", "--host", "--prompt", "--role", "--type", "--close-from", "--chdir", "--other-user"}),
-    "doas": ("u", set()), "exec": ("a", set()), "env": ("uCS", {"--unset", "--chdir", "--split-string"}),
+    "sudo": ("ugCDhprtTUR", {"--user", "--group", "--host", "--prompt", "--role", "--type", "--close-from", "--chdir", "--other-user",
+                             "--chroot", "--command-timeout"}),
+    "doas": ("u", set()), "exec": ("a", set()), "env": ("uCSa", {"--unset", "--chdir", "--argv0"}),   # its -S: env_string()
     "nohup": ("", set()), "nice": ("n", {"--adjustment"}), "ionice": ("cnp", {"--class", "--classdata", "--pid"}),
     "timeout": ("ks", {"--kill-after", "--signal"}), "stdbuf": ("ioe", {"--input", "--output", "--error"}),
     "xargs": ("InPdLsaE", {"--max-args", "--max-procs", "--delimiter", "--replace", "--max-lines", "--max-chars", "--arg-file", "--eof"}),
-    "builtin": ("", set()), "time": ("f", {"--format"}), "caffeinate": ("t", set()), "command": ("", set()),
+    "builtin": ("", set()), "time": ("fo", {"--format", "--output"}), "caffeinate": ("tw", set()), "command": ("", set()),
 }
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
 RESERVED = {"if", "then", "else", "elif", "fi", "while", "until", "do", "done", "{", "}", "!", "esac", "coproc"}
@@ -182,6 +183,27 @@ def nested(text: str) -> bool:
         return bool(LOOSE.search(text))
 
 
+def env_string(words: list, short_ops: str):
+    """words: env's words from one option on. When that option is the string option (-S, in a cluster or with its value
+    attached, --split-string or a shorter spelling of it), the env command it stands for: env splits the string, puts it
+    in front of the words that follow, and reads its own options from it again. None for any other option."""
+    o = words[0]
+    if o.startswith("--"):
+        name, eq, val = o.partition("=")
+        if len(name) < 3 or not "--split-string".startswith(name):
+            return None
+        attached = bool(eq)
+    else:
+        k = next((j for j, c in enumerate(o) if j and c in short_ops), None)
+        if o[:1] != "-" or k is None or o[k] != "S":
+            return None
+        val, attached = o[k + 1:], k + 1 < len(o)
+    rest = words[1:] if attached else words[2:]
+    if not attached:
+        val = words[1] if len(words) > 1 else ""
+    return " ".join(["env", re.sub(r"\\[_tnrfv]", " ", val), shlex.join(rest)])   # \_ and its like part words in the string
+
+
 def shell_runs_bw(args: list) -> bool:
     """args: the words after a shell's name. Its options come first; -c makes the first word after them the command
     string. A long option (--norc) is never the -c flag, whatever letters it holds; -o and -O (and --rcfile,
@@ -255,10 +277,9 @@ def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
                     i += 1; break
                 if base == "command" and (o in ("-v", "-V") or (o.startswith("-") and not o.startswith("--") and ("v" in o or "V" in o))):
                     return False                                  # a lookup, not a run
-                if base == "env" and o.startswith("--split-string="):
-                    return nested(o.split("=", 1)[1])
-                if base == "env" and (o == "-S" or o == "--split-string") and i + 1 < len(words):
-                    return nested(words[i + 1])                   # env -S 'bw status' runs the string
+                split = env_string(words[i:], short_ops) if base == "env" else None
+                if split is not None:
+                    return nested(split)
                 if base == "env" and o == "-":
                     i += 1; continue                              # env - (the old spelling of -i) clears the environment
                 if o.startswith("--"):
