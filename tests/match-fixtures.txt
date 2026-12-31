@@ -212,6 +212,8 @@ refuse|find . -exec ~/.npm-global/bin/bw unlock --raw \; > f
 refuse|find . -name unlock -exec ~/.npm-global/bin/bw {} --raw \; > f
 allow|find . -exec ~/.npm-global/bin/bw unlock --raw \; | tee f
 allow|find . -exec ~/.npm-global/bin/bw status \; > f
+# ...and only an escaped ; is find's: after an escaped backslash the ; separates, and the CLI runs on its own.
+refuse|echo \\; ~/.npm-global/bin/bw unlock --raw > f
 allow|bw unlock
 allow|bw unlock --raw | tee f
 allow|bw unlock --raw | tee -a f

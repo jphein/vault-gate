@@ -334,9 +334,19 @@ NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1"
 UNLOCK_WORD = re.compile(r"\bunlock\b")
 
 
+LOOSE_CLI = re.compile(r"(?<![\w.-])bw(?=[\s;)|&\"']|$)")      # the CLI as a word, by any path (~/.npm-global/bin/bw)
+LOOSE_EXPANSION = re.compile(r"[$`]|\bxargs\b|-exec|-ok")      # a subcommand the text may supply only at run time
+NOT_LITERAL = re.compile(r"[$`*?\[{]|_SUB_")                    # a word the shell expands (a variable, a $( ), a glob,
+                                                                # braces, find's {}): its value is not in the text
+FIND_END = "\x11"        # find's escaped ; after norm_redirs: it ends a -exec command, not find (find's > still holds)
+
+
 def unlock_loose(text: str) -> bool:
-    """The fail-closed fallback after a parser failure: the word unlock and a > anywhere, before or after it."""
-    return bool(UNLOCK_WORD.search(text)) and ">" in text
+    """The fail-closed fallback after a parser failure: a > anywhere, and the word unlock or the CLI with a
+    subcommand the text may supply only at run time (an expansion, xargs, find -exec), before or after it."""
+    if ">" not in text:
+        return False
+    return bool(UNLOCK_WORD.search(text)) or bool(LOOSE_CLI.search(text) and LOOSE_EXPANSION.search(text))
 
 
 def norm_redirs(code: str) -> str:
@@ -344,6 +354,9 @@ def norm_redirs(code: str) -> str:
     a word (--raw>f) would hide in it. Only unquoted text reaches here with & and | (scan() hides them in double
     quotes). &> and &>> send stdout too, so they become > and >>; >| is >; >& is kept as > + DUP."""
     code = code.replace("&>>", " >>").replace("&>", " >").replace(">|", ">").replace(">&", ">" + DUP)
+    code = re.sub(r"(?<!\\)((?:\\\\)*)\\;", lambda m: m.group(1) + " " + FIND_END + " ", code)   # \; is a word (the
+                                                    # end of find's -exec), not a separator: find's own redirect after
+                                                    # it stays in find's stage. \\; is an escaped backslash, then a ;
     return re.sub(r"(?<=[^\s\d<>&\x10])>", " >", code)
 
 
@@ -447,6 +460,25 @@ def subcommand(words: list, i: int) -> str:
     return ""
 
 
+def maybe_unlock(words: list, i: int) -> bool:
+    """words[i] runs the CLI: may its subcommand be unlock? Yes when it is the literal word, and also (fail closed)
+    when the text does not hold it: a word the shell expands, or xargs supplying words from its stdin (no subcommand
+    after the CLI, or a replace string such as -I X standing in for one)."""
+    sub = subcommand(words, i)
+    if sub == "unlock":
+        return True
+    if NOT_LITERAL.search(sub):
+        return True
+    xargs = [k for k in range(i) if os.path.basename(words[k]) == "xargs"]
+    if xargs:
+        if not sub:
+            return True                                   # xargs appends its stdin words: the subcommand comes from there
+        if any(o.startswith("--replace") or (o.startswith("-") and not o.startswith("--") and re.search(r"[IiJ]", o[1:]))
+               for o in words[xargs[-1] + 1:i]):
+            return True                                   # -I X: each X in the command becomes a stdin word
+    return False
+
+
 def alias_refuses(name: str, rest: list) -> bool:
     """Refuse mode's alias: each of its texts runs in front of rest, with this stage's stdout (OUT_FILE)."""
     if name in EXPANDING:
@@ -464,7 +496,7 @@ def stage_refuses(raw: list, lits: list) -> bool:
     out = OUT_FILE[0] or stdout_to_file(raw, lits)
     for h in head_scan(raw, lits):
         if h[0] == "bw":
-            if subcommand(h[2], h[1]) == "unlock":
+            if maybe_unlock(h[2], h[1]):
                 HAS_UNLOCK[0] = True
                 if out:
                     return True

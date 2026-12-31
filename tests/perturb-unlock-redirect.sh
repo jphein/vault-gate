@@ -36,12 +36,25 @@ mut "a glued > not split off"             $M '    return re.sub(r"(?<=[^\s\d<>&\
 mut "/dev/null taken as a file"           $M 'NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1", "/dev/fd/2"}' 'NOT_A_FILE = set()'
 mut "stderr counted as stdout"            $M '        fd = int(m.group(1)) if m.group(1) else (0 if m.group(2) == "<>" else 1)' '        fd = 0 if (m.group(2) == "<>" and not m.group(1)) else 1'
 mut ">&word not a file"                   $M '                v = "safe" if unquote(t, lits) in NOT_A_FILE else "file"' '                v = "safe"'
-mut "the subcommand not checked"          $M '            if subcommand(h[2], h[1]) == "unlock":' '            if True:'
+mut "the subcommand not checked"          $M '            if maybe_unlock(h[2], h[1]):' '            if True:'
 mut "the redirect not checked"            $M '    out = OUT_FILE[0] or stdout_to_file(raw, lits)' '    out = True'
 mut "a -c string does not inherit stdout" $M '    saved = OUT_FILE[0]; OUT_FILE[0] = out ' '    saved = OUT_FILE[0]; OUT_FILE[0] = OUT_FILE[0] '
 mut "a \$( ) does not see its line's >"   $M 'OUT_FILE[0] = saved or line_out_to_file(code, lits)' 'OUT_FILE[0] = saved'
 mut "a parse failure fails open"          $M '        return unlock_loose(text)' '        return False'
-mut "the fallback needs > after unlock"   $M '    return bool(UNLOCK_WORD.search(text)) and ">" in text' '    return bool(re.search(r"\bunlock\b[\s\S]*>", text))'
+mut "the fallback needs > after unlock"   $M '    if ">" not in text:
+        return False
+    return bool(UNLOCK_WORD.search(text)) or' '    return bool(re.search(r"\bunlock\b[\s\S]*>", text)) or'
+# round 2 (guard read r1): a subcommand the text does not hold fails closed; find -exec writes to find's stdout
+mut "a \$ subcommand read as a literal"   $M 'NOT_LITERAL = re.compile(r"[$`*?\[{]|_SUB_")' 'NOT_LITERAL = re.compile(r"[`*?\[{]|_SUB_")'
+mut "a \$( ) subcommand read as a literal" $M 'NOT_LITERAL = re.compile(r"[$`*?\[{]|_SUB_")' 'NOT_LITERAL = re.compile(r"[$`*?\[{]")'
+mut "find's {} read as a literal"         $M 'NOT_LITERAL = re.compile(r"[$`*?\[{]|_SUB_")' 'NOT_LITERAL = re.compile(r"[$`*?\[]|_SUB_")'
+mut "xargs with no subcommand allowed"    $M '        if not sub:
+            return True' '        if not sub:
+            return False'
+mut "xargs -I X read as a literal"        $M '            return True                                   # -I X' '            return False                                  # -I X'
+mut "find's \\; still splits its stage"   $M '    code = re.sub(r"(?<!\\)((?:\\\\)*)\\;", lambda m: m.group(1) + " " + FIND_END + " ", code)' '    code = code'
+mut "an escaped backslash then ; read as \\;" $M 're.sub(r"(?<!\\)((?:\\\\)*)\\;", lambda m: m.group(1)' 're.sub(r"()\\;", lambda m: m.group(1)'
+mut "the fallback ignores an expansion"   $M '    return bool(UNLOCK_WORD.search(text)) or bool(LOOSE_CLI.search(text) and LOOSE_EXPANSION.search(text))' '    return bool(UNLOCK_WORD.search(text))'
 mut "fd copies not followed"              $M '                fds[fd] = fds.get(src, inherited(src))' '                fds[fd] = "safe"'
 mut "a copy reads the fd before this stage" $M '                fds[fd] = fds.get(src, inherited(src))' '                fds[fd] = inherited(src)'
 mut "an unknown fd counted safe"          $M '    return EXEC_FDS.get(fd, "safe" if fd in (1, 2) else "unknown")' '    return EXEC_FDS.get(fd, "safe")'
