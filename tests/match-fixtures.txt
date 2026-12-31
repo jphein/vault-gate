@@ -188,6 +188,13 @@ allow|key=$(bw unlock --raw); printf ok >status.txt
 allow|(bw unlock --raw) 2>err.txt
 allow|{ bw unlock --raw; } | tee f
 allow|exec 2>err.txt; bw unlock --raw
+# Perturbation gaps (PR 33 gate): each row is caught only by the part a mutant removes, with the whole-text rule off
+# (no scope word in the text) or not reached. exec's descriptors carry to the next stage: 1>&2 copies the file;
+# a subshell whose ( and ) are glued to ; is still a group, and its redirect reaches the unlock inside it; N>&M-
+# closes M, so a later 1>&M copies a closed descriptor (bash refuses to run the command at all).
+refuse|exec 2>token.txt; bw unlock --raw 1>&2
+refuse|true;(bw unlock --raw;) >token.txt
+allow|bw unlock --raw 3>token.txt 4>&3- 1>&3
 allow|bw unlock
 allow|bw unlock --raw | tee f
 allow|bw unlock --raw | tee -a f
