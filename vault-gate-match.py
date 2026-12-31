@@ -183,10 +183,33 @@ def nested(text: str) -> bool:
         return bool(LOOSE.search(text))
 
 
+def env_reads(val: str) -> str:
+    """The part of env's string that env reads: outside quotes, \\c ends it, and so does a # that starts a word."""
+    q, start, i = "", True, 0
+    while i < len(val):
+        c, two = val[i], val[i:i + 2]
+        if c == "\\":
+            if two == "\\c" and not q:
+                return val[:i]
+            start = two == "\\_" and not q
+            i += 2; continue
+        if q:
+            q = "" if c == q else q
+        elif c in "'\"":
+            q, start = c, False
+        elif c == "#" and start:
+            return val[:i]
+        else:
+            start = c.isspace()
+        i += 1
+    return val
+
+
 def env_string(words: list, short_ops: str):
     """words: env's words from one option on. When that option is the string option (-S, in a cluster or with its value
     attached, --split-string or a shorter spelling of it), the env command it stands for: env splits the string, puts it
-    in front of the words that follow, and reads its own options from it again. None for any other option."""
+    in front of the words that follow, and reads its own options from it again; and, when the string holds syntax a shell
+    does not have (a backslash or #), its text and those words again for the loose match. None for any other option."""
     o = words[0]
     if o.startswith("--"):
         name, eq, val = o.partition("=")
@@ -201,7 +224,9 @@ def env_string(words: list, short_ops: str):
     rest = words[1:] if attached else words[2:]
     if not attached:
         val = words[1] if len(words) > 1 else ""
-    return " ".join(["env", re.sub(r"\\[_tnrfv]", " ", val), shlex.join(rest)])   # \_ and its like part words in the string
+    after = shlex.join(rest)
+    loose = re.sub(r"\\.", " ", val) + " " + after if re.search(r"[\\#]", val) else ""
+    return " ".join(["env", re.sub(r"\\[_tnrfv]", " ", env_reads(val)), after]), loose   # \_ and its like part words in the string
 
 
 def shell_runs_bw(args: list) -> bool:
@@ -279,11 +304,12 @@ def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
                     return False                                  # a lookup, not a run
                 split = env_string(words[i:], short_ops) if base == "env" else None
                 if split is not None:
-                    return nested(split)
+                    return nested(split[0]) or bool(LOOSE.search(split[1]))
                 if base == "env" and o == "-":
                     i += 1; continue                              # env - (the old spelling of -i) clears the environment
                 if o.startswith("--"):
-                    i += 1 + (1 if o in long_ops else 0); continue
+                    # getopt takes a long option by any unambiguous beginning
+                    i += 1 + (1 if any(l.startswith(o) for l in long_ops) else 0); continue
                 if o.startswith("-") and len(o) > 1:
                     # a cluster (-rn, -Eu): the first operand letter takes the rest of the cluster as its value, or the
                     # next word when it is the last letter (xargs -rn 1, sudo -Eu x); -n1 keeps its value inside
@@ -317,6 +343,7 @@ def head_is_bw(words: list, lits: list, seen: frozenset = frozenset()) -> bool:
 def split_commands(code: str):
     lex = shlex.shlex(code, posix=True, punctuation_chars=";&|()")
     lex.whitespace_split = True
+    lex.commenters = ""                                       # scan() has taken the comments out already
     cur = []
     for tok in lex:
         if all(ch in ";&|()" for ch in tok):                  # shlex joins neighbours: "()" in f() { ...; }, "((", ");"

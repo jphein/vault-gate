@@ -162,6 +162,45 @@ pass|env -S 'echo' bw status
 pass|env -uS echo bw
 trip|env -uSx bw status
 pass|env -uSbw echo hi
+# text in env's string that a shell would read another way: the words after the string still run
+trip|env -S '#x' bw status
+trip|env -S'#x' bw status
+trip|env -iS '#x' bw status
+trip|env -iS'#x' bw status
+trip|env -vS '#x' bw status
+trip|env --split='#x' bw status
+trip|env --split-string '#x' bw status
+trip|env --split-string='#x' bw status
+trip|env -S '\c' bw status
+trip|env -S'\c' bw status
+trip|env -iS '\c' bw status
+trip|env --split='\c' bw status
+trip|env -S 'bw\c' status
+trip|env -S '-i\_#x' bw status
+trip|env -S 'nice #x' bw status
+trip|env -S '\c' sh -c 'bw status'
+trip|env -S '#x' sh -c 'bw status'
+trip|env -S '#x' /x/bw status
+trip|env -S '\c' /x/bw status
+trip|env -S '-i\_#x' /x/bw status
+trip|env -S '/x/bw\_status'
+trip|env -S 'FOO=a#b /x/bw' status
+trip|env -S '-u " #x" /x/bw status'
+trip|env -S "-u 'a\' #x' bw status"
+trip|env --s 'bw status'
+trip|env -0S 'bw status'
+trip|env --split-string= bw status
+pass|env -S '#x' echo hi
+pass|env -S 'echo a#b' hi
+pass|env -S 'echo \_ hi'
+# a long option that takes an operand, by the beginning of its name
+trip|env --c / bw status
+trip|env --u X bw status
+trip|timeout --k 1 5 bw status
+trip|nice --adj 3 bw status
+trip|sudo --us root bw status
+pass|env --u bw echo hi
+pass|timeout --k 1 5 echo bw
 # operand letters the tables did not have
 trip|time -o out bw status
 trip|time -po out bw status
