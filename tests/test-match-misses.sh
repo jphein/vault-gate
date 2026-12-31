@@ -136,6 +136,7 @@ trip|sudo -Eu x xargs -rn 1 bw get item
 # the operand stays inside the cluster when letters follow the operand letter (unchanged)
 trip|echo x | xargs -rn1 bw get item
 trip|sudo -Eux bw status
+trip|sudo -ug bw status
 trip|echo x | xargs -n1 bw get item
 pass|echo x | xargs -rn 1 echo bw
 pass|sudo -Eu x echo bw
