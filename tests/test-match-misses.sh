@@ -141,6 +141,87 @@ trip|echo x | xargs -n1 bw get item
 pass|echo x | xargs -rn 1 echo bw
 pass|sudo -Eu x echo bw
 pass|sudo -Eu bw echo hi
+# env's string option in every spelling; its string goes in front of the words after it, and may hold env's own options
+trip|env -S 'bw status'
+trip|env -iS 'bw status'
+trip|env -vS 'bw status'
+trip|env -S'bw status'
+trip|env -iS'bw status'
+trip|env --split-string='bw status'
+trip|env --split-string 'bw status'
+trip|env --split 'bw status'
+trip|env --split='bw status'
+trip|env -S 'nice -n 5' bw status
+trip|env -S '-u HOME bw status'
+trip|env -S 'bw\_status'
+trip|env -a x bw status
+trip|env --argv0 x bw status
+pass|env -iS 'echo hi'
+pass|env -S'echo bw'
+pass|env -S 'echo' bw status
+pass|env -uS echo bw
+trip|env -uSx bw status
+pass|env -uSbw echo hi
+# text in env's string that a shell would read another way: the words after the string still run
+trip|env -S '#x' bw status
+trip|env -S'#x' bw status
+trip|env -iS '#x' bw status
+trip|env -iS'#x' bw status
+trip|env -vS '#x' bw status
+trip|env --split='#x' bw status
+trip|env --split-string '#x' bw status
+trip|env --split-string='#x' bw status
+trip|env -S '\c' bw status
+trip|env -S'\c' bw status
+trip|env -iS '\c' bw status
+trip|env --split='\c' bw status
+trip|env -S 'bw\c' status
+trip|env -S '-i\_#x' bw status
+trip|env -S 'nice #x' bw status
+trip|env -S '\c' sh -c 'bw status'
+trip|env -S '#x' sh -c 'bw status'
+trip|env -S '#x' /x/bw status
+trip|env -S '\c' /x/bw status
+trip|env -S '-i\_#x' /x/bw status
+trip|env -S '/x/bw\_status'
+trip|env -S 'FOO=a#b /x/bw' status
+trip|env -S '-u " #x" /x/bw status'
+trip|env -S "-u 'a\' #x' bw status"
+trip|env --s 'bw status'
+trip|env -0S 'bw status'
+trip|env --split-string= bw status
+pass|env -S '#x' echo hi
+pass|env -S 'echo a#b' hi
+pass|env -S 'echo \_ hi'
+# a long option that takes an operand, by the beginning of its name
+trip|env --c / bw status
+trip|env --u X bw status
+trip|timeout --k 1 5 bw status
+trip|nice --adj 3 bw status
+trip|sudo --us root bw status
+pass|env --u bw echo hi
+pass|timeout --k 1 5 echo bw
+# an option whose value is only ever attached (=value) leaves the next word alone
+trip|xargs --rep bw status
+trip|xargs --repl bw status
+trip|xargs --e bw status
+trip|xargs --eo bw status
+trip|xargs --max-l bw status
+trip|xargs --max-line bw status
+trip|xargs --replace=X bw status
+pass|xargs --rep echo bw
+# operand letters the tables did not have
+trip|time -o out bw status
+trip|time -po out bw status
+trip|time --output out bw status
+trip|caffeinate -w 1 bw status
+trip|sudo --chroot /x bw status
+trip|sudo -R /x bw status
+trip|sudo -ER /x bw status
+trip|sudo --command-timeout 5 bw status
+pass|time -o out echo bw
+pass|caffeinate -w 1 echo bw
+pass|sudo -R /x echo bw
 CASES
 # a deep acyclic alias chain (1200 links) ends in bw: deeper than the stack, so it gates
 deep="shopt -s expand_aliases"$'\n'"alias"; for i in $(seq 0 1199); do deep="$deep a$i=a$((i+1))"; done; deep="$deep a1200=bw"$'\n'"a0 status"
