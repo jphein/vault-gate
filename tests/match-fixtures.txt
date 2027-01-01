@@ -205,6 +205,9 @@ refuse|~/.npm-global/bin/bw $(echo unlock) --raw > f
 refuse|echo unlock | xargs ~/.npm-global/bin/bw > f
 refuse|echo unlock | xargs -I X ~/.npm-global/bin/bw X --raw > f
 refuse|~/.npm-global/bin/bw $S --raw > f '
+refuse|echo x | xargs ~/.npm-global/bin/bw > f '
+refuse|find . -exec ~/.npm-global/bin/bw {} \; > f '
+allow|echo "$x" > f; git commit -m 'the CLI (bw; and bw) is named here
 allow|S=unlock; ~/.npm-global/bin/bw $S --raw | tee f
 allow|echo x | xargs ~/.npm-global/bin/bw status > f
 # Fold 2: a find -exec command writes to find's own stdout, so find's redirect after the escaped ; reaches it.

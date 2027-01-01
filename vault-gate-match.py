@@ -334,8 +334,10 @@ NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1"
 UNLOCK_WORD = re.compile(r"\bunlock\b")
 
 
-LOOSE_CLI = re.compile(r"(?<![\w.-])bw(?=[\s;)|&\"']|$)")      # the CLI as a word, by any path (~/.npm-global/bin/bw)
-LOOSE_EXPANSION = re.compile(r"[$`]|\bxargs\b|-exec|-ok")      # a subcommand the text may supply only at run time
+LOOSE_SUPPLIED = re.compile(                                   # the CLI (by any path) with a subcommand the text
+    r"(?<![\w.-])bw(?:\s+-\S+)*\s+[\"']?[$`]"                   # does not hold: an expansion where the subcommand
+    r"|\bxargs\b[^;|&\n]*(?<![\w.-])bw(?=[\s;)|&\"']|$)"         # goes, or the CLI after xargs or find -exec in
+    r"|\s-(?:exec|ok)(?:dir)?\s[^;|&\n]*(?<![\w.-])bw(?=[\s;)|&\"']|$)")   # the same stage
 NOT_LITERAL = re.compile(r"[$`*?\[{]|_SUB_")                    # a word the shell expands (a variable, a $( ), a glob,
                                                                 # braces, find's {}): its value is not in the text
 FIND_END = "\x11"        # find's escaped ; after norm_redirs: it ends a -exec command, not find (find's > still holds)
@@ -343,10 +345,10 @@ FIND_END = "\x11"        # find's escaped ; after norm_redirs: it ends a -exec c
 
 def unlock_loose(text: str) -> bool:
     """The fail-closed fallback after a parser failure: a > anywhere, and the word unlock or the CLI with a
-    subcommand the text may supply only at run time (an expansion, xargs, find -exec), before or after it."""
+    subcommand the text does not hold (an expansion in its place, xargs or find -exec in front), before or after it."""
     if ">" not in text:
         return False
-    return bool(UNLOCK_WORD.search(text)) or bool(LOOSE_CLI.search(text) and LOOSE_EXPANSION.search(text))
+    return bool(UNLOCK_WORD.search(text)) or bool(LOOSE_SUPPLIED.search(text))
 
 
 def norm_redirs(code: str) -> str:
