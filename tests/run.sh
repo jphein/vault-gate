@@ -383,14 +383,22 @@ out=$(run env); rc=$?
 [ $rc -eq 2 ] && grep -q "BLOCKED: no vault on this host" <<<"$out" && ! grep -q "Unlock window\|wrong password" <<<"$out" && [ ! -e "$T/run/vault-gate.remote-open" ] \
   && ok "LANE_HOST=1 in the host's config: refused even with a CLI present" || bad "lane host: rc=$rc out=$out"
 rm -f "$T/.config/vault-gate/config"
+# The wrapper's cases below run a copy that reads a LOCAL login session (fixture /proc and loginctl), so the caller
+# guard lets them through wherever this suite runs (an ssh or service-started run is itself a caller it would refuse).
+# The guard's own cases are tests/caller-guard.sh.
+mkdir -p "$T/wproc"; printf 7 > "$T/wproc/sessionid"; printf '0::/user.slice/session-7.scope\n' > "$T/wproc/cgroup"
+printf '#!/bin/sh\nprintf "Remote=no\\nRemoteHost=\\n"\n' > "$T/wloginctl"; chmod +x "$T/wloginctl"
+WR="$T/bw-wrapper.sh"
+sed -e 's|^__vg_proc="/proc/\$\$"$|__vg_proc="'"$T"'/wproc"|' -e 's|^__vg_loginctl=/usr/bin/loginctl$|__vg_loginctl='"$T"'/wloginctl|' "$R/bw-wrapper.sh" > "$WR"
+[ "$(diff "$R/bw-wrapper.sh" "$WR" | grep -c '^[<>]')" = 4 ] && ok "wrapper cases use a local-session copy (two fixture lines differ)" || bad "wrapper copy: not exactly two lines differ"
 # the PATH wrapper says the same and exits 2, instead of exec'ing a CLI that is not there (HOME=$T has none)
-out=$(PATH="$T/bin:$PATH" HOME="$T" bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
+out=$(PATH="$T/bin:$PATH" HOME="$T" bash "$WR" status 2>&1); rc=$?
 [ $rc -eq 2 ] && grep -q "no vault on this host" <<<"$out" && ok "wrapper on a host with no CLI: exit 2, says why" || bad "wrapper no CLI: rc=$rc out=$out"
 mkdir -p "$T/.npm-global/bin"; printf '#!/bin/sh\necho real-cli-ran\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/.npm-global/bin/bw"
-out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
+out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$WR" status 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = real-cli-ran ] && ok "wrapper with a CLI present: execs it" || bad "wrapper with CLI: rc=$rc out=$out"
 printf 'LANE_HOST=1\n' > "$T/.config/vault-gate/config"
-out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
+out=$(PATH="$T/bin:$PATH" HOME="$T" BW_SESSION=x bash "$WR" status 2>&1); rc=$?
 [ $rc -eq 2 ] && [[ "$out" != *real-cli-ran* ]] && ok "wrapper on a LANE_HOST=1 host: exit 2 even with a CLI" || bad "wrapper lane: rc=$rc out=$out"
 rm -rf "$T/.npm-global" "$T/.config/vault-gate/config"
 # vault-login.sh (Sen's re-login tool): public repo, so no account or server inside it; lane hosts refuse; status
@@ -774,48 +782,52 @@ printf '#!/bin/sh\necho real-cli-ran\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/
 led() { PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x "$@" >/dev/null 2>&1; cat "$T/run/vault-calls.log" 2>/dev/null; rm -f "$T/run/vault-calls.log"; }
 sha=$(printf '%s' "fixture item name" | sha256sum | cut -c1-12)
 # a real bash -c parent whose argv0 is forged with exec -a and whose command string carries a secret-looking token
-l=$(led bash -c 'exec -a hunter2argv0 bash -c "bash \"$0\" get password \"fixture item name\"; X=hunter2zzzzzzzzzzzzzzzzzzzzzzzz; true"' "$R/bw-wrapper.sh")
+l=$(led bash -c 'exec -a hunter2argv0 bash -c "bash \"$0\" get password \"fixture item name\"; X=hunter2zzzzzzzzzzzzzzzzzzzzzzzz; true"' "$WR")
 [[ "$l" == *"verb=get obj=password item=$sha parent=bash"* ]] && ! grep -q "fixture item name\|hunter2\|zzzz" <<<"$l" \
   && ok "wrapper ledger: get password → verb, object, item sha, parent from /proc exe (forged argv0 ignored)" || bad "wrapper ledger get: $l"
-l=$(led bash "$R/bw-wrapper.sh" unlock "hunter2-positional-secret")
+l=$(led bash "$WR" unlock "hunter2-positional-secret")
 [[ "$l" == *"verb=other obj=- item=-"* ]] && ! grep -q "hunter2" <<<"$l" && ok "wrapper ledger: unlock <secret> → verb other, no argument" || bad "wrapper ledger unlock: $l"
-l=$(led bash "$R/bw-wrapper.sh" get "hunter2-as-object" "x")
+l=$(led bash "$WR" get "hunter2-as-object" "x")
 [[ "$l" == *"verb=get obj=other item="* ]] && ! grep -q "hunter2" <<<"$l" && ok "wrapper ledger: unknown object word → other" || bad "wrapper ledger obj: $l"
-l=$(led bash "$R/bw-wrapper.sh" get password)
+l=$(led bash "$WR" get password)
 [[ "$l" == *"verb=get obj=password item=-"* ]] && ok "wrapper ledger: get with no item → item -" || bad "wrapper ledger no item: $l"
 # global options anywhere (the palace needle loader: `bw --nointeraction get password <id>`); a --session value is skipped whole
-l=$(led bash "$R/bw-wrapper.sh" --nointeraction get password "fixture item name")
+l=$(led bash "$WR" --nointeraction get password "fixture item name")
 [[ "$l" == *"verb=get obj=password item=$sha "* ]] && ok "wrapper ledger: --nointeraction before the verb → still get password + item sha" || bad "wrapper ledger global opt: $l"
-l=$(led bash "$R/bw-wrapper.sh" --session "hunter2-session-token" --raw get item "fixture item name" --nointeraction)
+l=$(led bash "$WR" --session "hunter2-session-token" --raw get item "fixture item name" --nointeraction)
 [[ "$l" == *"verb=get obj=item item=$sha "* ]] && ! grep -q "hunter2" <<<"$l" && ok "wrapper ledger: --session <v> skipped as a unit, --raw and a trailing option ignored" || bad "wrapper ledger session opt: $l"
-l=$(led bash "$R/bw-wrapper.sh" --session=hunter2-inline-token status)
+l=$(led bash "$WR" --session=hunter2-inline-token status)
 [[ "$l" == *"verb=status obj=- item=-"* ]] && ! grep -q "hunter2" <<<"$l" && ok "wrapper ledger: --session=<v> skipped, status still named" || bad "wrapper ledger session= opt: $l"
 printf '#!/bin/sh\necho "real-cli-ran $#"\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/.npm-global/bin/bw"
-out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$R/bw-wrapper.sh" --session "hunter2-session-token" --raw get item "fixture item name" --nointeraction 2>&1)
+out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$WR" --session "hunter2-session-token" --raw get item "fixture item name" --nointeraction 2>&1)
 [ "$out" = "real-cli-ran 7" ] && ok "wrapper ledger: the CLI still execs with all 7 arguments after the option forms" || bad "wrapper ledger exec after opts: $out"
 printf '#!/bin/sh\necho real-cli-ran\n' > "$T/.npm-global/bin/bw"; chmod +x "$T/.npm-global/bin/bw"
-out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$R/bw-wrapper.sh" get password 2>&1); [ "$out" = real-cli-ran ] && ok "wrapper ledger: the CLI still execs after a no-item get" || bad "wrapper ledger exec: $out"
+out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$WR" get password 2>&1); [ "$out" = real-cli-ran ] && ok "wrapper ledger: the CLI still execs after a no-item get" || bad "wrapper ledger exec: $out"
 # a sha256sum that fails: item becomes -, the CLI still runs
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/sha256sum"; chmod +x "$T/bin/sha256sum"
-out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$R/bw-wrapper.sh" get password "fixture item name" 2>&1); l=$(cat "$T/run/vault-calls.log" 2>/dev/null); rm -f "$T/run/vault-calls.log" "$T/bin/sha256sum"
+out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$WR" get password "fixture item name" 2>&1); l=$(cat "$T/run/vault-calls.log" 2>/dev/null); rm -f "$T/run/vault-calls.log" "$T/bin/sha256sum"
 [ "$out" = real-cli-ran ] && [[ "$l" == *"item=- "* ]] && ! grep -q "fixture" <<<"$l" && ok "wrapper ledger: a failing sha256sum → item -, CLI still runs" || bad "wrapper ledger sha fail: out=$out l=$l"
-PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$R/bw-wrapper.sh" status >/dev/null 2>&1
+PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$WR" status >/dev/null 2>&1
 [ "$(stat -c %a "$T/run/vault-calls.log" 2>/dev/null)" = 600 ] && ok "wrapper ledger: 0600" || bad "wrapper ledger mode: $(stat -c %a "$T/run/vault-calls.log" 2>/dev/null)"
-chmod 644 "$T/run/vault-calls.log"; PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$R/bw-wrapper.sh" status >/dev/null 2>&1
+chmod 644 "$T/run/vault-calls.log"; PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x bash "$WR" status >/dev/null 2>&1
 [ "$(stat -c %a "$T/run/vault-calls.log" 2>/dev/null)" = 600 ] && ok "wrapper ledger: an existing 0644 file is forced back to 0600" || bad "wrapper ledger 0644: $(stat -c %a "$T/run/vault-calls.log" 2>/dev/null)"
 rm -f "$T/run/vault-calls.log"; mkfifo "$T/run/vault-calls.log"
-out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x timeout 5 bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
+out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x timeout 5 bash "$WR" status 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = real-cli-ran ] && ok "wrapper ledger: a planted FIFO is skipped, no hang, CLI runs" || bad "wrapper ledger fifo: rc=$rc out=$out"
 rm -f "$T/run/vault-calls.log"; ln -s "$T/run/nowhere" "$T/run/vault-calls.log"
-out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x timeout 5 bash "$R/bw-wrapper.sh" status 2>&1); rc=$?
+out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x timeout 5 bash "$WR" status 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = real-cli-ran ] && [ ! -e "$T/run/nowhere" ] && ok "wrapper ledger: a dangling symlink is not followed, CLI runs" || bad "wrapper ledger dangling: rc=$rc target=$([ -e "$T/run/nowhere" ] && echo written)"
 rm -f "$T/run/vault-calls.log"
-out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x VAULT_CALL_LEDGER=0 bash "$R/bw-wrapper.sh" status 2>&1)
+out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x VAULT_CALL_LEDGER=0 bash "$WR" status 2>&1)
 [ ! -e "$T/run/vault-calls.log" ] && ok "wrapper ledger: VAULT_CALL_LEDGER=0 writes nothing" || bad "wrapper ledger off still wrote"
 
 # vault-unlock-inline.sh (the no-tmux fallback): its own file, every case through a pty
 bash "$R/tests/unlock-inline.sh" > "$T/unlock-inline.out" 2>&1 && ok "unlock-inline: $(grep -c '^ok:' "$T/unlock-inline.out") cases ALL PASS (tests/unlock-inline.sh)" \
   || { bad "unlock-inline: $(grep -c '^FAIL' "$T/unlock-inline.out") failing (tests/unlock-inline.sh)"; grep '^FAIL' "$T/unlock-inline.out" | head -5; }
+
+# the wrapper's caller guard (Flow 20f65e3e): its own file, fixture /proc and loginctl, a stub CLI
+bash "$R/tests/caller-guard.sh" > "$T/caller-guard.out" 2>&1 && ok "caller guard: $(grep -c '^ok:' "$T/caller-guard.out") cases ALL PASS (tests/caller-guard.sh)" \
+  || { bad "caller guard: $(grep -c '^FAIL' "$T/caller-guard.out") failing (tests/caller-guard.sh)"; grep '^FAIL' "$T/caller-guard.out" | head -5; }
 
 # install.sh / uninstall.sh: its own file (temp HOME and checkout; executes neither the CLI nor the wrapper)
 bash "$R/tests/install.sh" > "$T/install.out" 2>&1 && ok "install: $(grep -c '^ok:' "$T/install.out") cases ALL PASS (tests/install.sh)" \

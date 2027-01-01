@@ -35,6 +35,34 @@ Install `secret-tool` on Ubuntu/Debian:
 sudo apt install libsecret-tools
 ```
 
+## Callers with no terminal (the wrapper's caller guard)
+
+A call with no terminal on stdin or stderr is refused (exit 77) unless its login session is a local one. The wrapper
+reads the audit session id from `/proc` and asks `loginctl` (by absolute path) whether that session is remote:
+
+| Caller | Default |
+|---|---|
+| a terminal on stdin or stderr | runs |
+| a local login session (`Remote=no`), no terminal | runs |
+| a remote login session (`Remote=yes`), no terminal | refused, unless its `RemoteHost` is in `REMOTE_CALLERS_OK` |
+| no login session (a process a service manager started), no terminal | refused, unless its unit (from `/proc` cgroup, under this user's `user@UID.service`) is in `CALLER_UNITS_OK` |
+| a session `loginctl` does not know | refused |
+| `SSH_CONNECTION` set, its source not in `REMOTE_CALLERS_OK` | refused (this variable can only add a refusal) |
+
+```bash
+# ~/.config/vault-gate/config — both lists empty by default (default-deny); words separated by spaces
+REMOTE_CALLERS_OK="192.0.2.10 desk.example"
+CALLER_UNITS_OK="nightly-report.service"
+CALLER_GUARD=log    # rollout: write the line, let the call through; any other value (or none) enforces
+```
+
+Each refusal writes one line to `$XDG_RUNTIME_DIR/vault-refused.log` (time, reason, session id, remote host, ssh
+source, unit). The settings come from the config file only, never from the caller's environment.
+
+**Limits.** This is a tripwire for scripted use, not a boundary: a caller that can run commands as this user can run the
+vault CLI directly or read the cached token, so it only stops a script that goes through the wrapper. Keep the two lists
+short. The wider fence for a remote caller is how its ssh key is allowed in on the vault host. Tests: `tests/caller-guard.sh` (fixture `/proc` and `loginctl`); mutants: `tests/perturb-caller-guard.sh`.
+
 ## Headless hosts (familiar) and the strict matcher (2026-11-06)
 
 - **Where the window appears.** A host that shows a desktop is one with a seat0 graphical session of this user (`loginctl`), not one with a `gnome-shell` process: familiar runs a *headless* gnome-shell for its lane browsers, and the old test sent the window there, where nobody looks, while every lane waited out the 120 s hook timeout. On a headless host the unlock runs in a tmux session `vault-unlock` (the same `vault-unlock.sh`: retries, keyring, status file), and a Ghostty window attaching to it over ssh is opened on JP's active desktop: the unlocked one with the most recent input among `REMOTE_DESKTOPS` (config, default `katana wakizashi`; `REMOTE_DESKTOP=<host>` pins one), via `ssh <desktop> systemd-run --user --collect /usr/bin/ghostty -e ssh -t <host> tmux attach -t vault-unlock`. Without tmux the window runs `vault-unlock-inline.sh` instead.

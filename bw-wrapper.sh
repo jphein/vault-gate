@@ -33,7 +33,7 @@ REAL_BW="$HOME/.npm-global/bin/bw"
 # config says LANE_HOST=1 → say so and stop, instead of exec'ing a missing program
 # >>> vg_config (the same text in every script that reads the config; tests/install.sh compares them)
 # vg_config FILE: KEY=value lines read as data. Nothing in the file is run or expanded; other lines and keys are
-# ignored; a desktop that is not a plain host name is dropped (it becomes an ssh argument).
+# ignored; a desktop or allowlist word that is not a plain host or unit name is dropped (a desktop becomes an ssh argument).
 vg_config() {
     local line key val word hosts owner mode
     [ -f "$1" ] && [ -r "$1" ] || return 0
@@ -41,7 +41,7 @@ vg_config() {
     read -r owner mode < <(stat -L -c '%u %a' -- "$1") && { [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ]; } \
         && (( (8#$mode & 8#022) == 0 )) || { echo "vault-gate: $1 ignored: not yours, or writable by others" >&2; return 0; }
     while IFS= read -r line || [ -n "$line" ]; do
-        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(STORAGE|LANE_HOST|REMOTE_DESKTOPS|REMOTE_DESKTOP|VAULT_EMAIL|VAULT_SERVER)=(.*)$ ]] || continue
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(STORAGE|LANE_HOST|REMOTE_DESKTOPS|REMOTE_DESKTOP|VAULT_EMAIL|VAULT_SERVER|REMOTE_CALLERS_OK|CALLER_UNITS_OK|CALLER_GUARD)=(.*)$ ]] || continue
         key="${BASH_REMATCH[2]}" val="${BASH_REMATCH[3]}"
         if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] || [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
             val="${BASH_REMATCH[1]}"
@@ -49,7 +49,7 @@ vg_config() {
             val="${val%%[[:space:]]#*}"
             val="${val%"${val##*[![:space:]]}"}"
         fi
-        if [[ "$key" == REMOTE_DESKTOP* ]]; then
+        if [[ "$key" == REMOTE_DESKTOP* || "$key" == *_OK ]]; then
             hosts=""
             while IFS= read -r -d ' ' word; do
                 [[ ! "$word" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*$ ]] || hosts+="${hosts:+ }$word"
@@ -61,11 +61,71 @@ vg_config() {
 }
 # <<< vg_config
 LANE_HOST=0
+# the caller guard's settings come from the config alone, never from the caller's environment
+REMOTE_CALLERS_OK="" CALLER_UNITS_OK="" CALLER_GUARD=""
 vg_config "$HOME/.config/vault-gate/config"
 if [ "$LANE_HOST" = 1 ] || [ ! -x "$REAL_BW" ]; then
     echo "no vault on this host ($(hostname)): lane hosts never unlock the vault; a secret reaches them only as a 0600 file the lead places." >&2
     exit 2
 fi
+
+# >>> caller_guard (Flow 20f65e3e): a caller with no terminal is refused unless its login session is local
+# Refused: a call with no terminal on stdin or stderr whose login session (the audit session id in /proc, looked up
+# with loginctl) is remote, is unknown, or is missing (a process a service manager started), unless the config names
+# it: REMOTE_CALLERS_OK (the session's RemoteHost, or the first field of SSH_CONNECTION) or CALLER_UNITS_OK (the unit
+# of a process in this user's service manager, read from /proc cgroup). Both lists are empty by default: default-deny.
+# SSH_CONNECTION can only add a refusal, never allow. Every refusal writes one line (time, reason, session id, remote
+# host, ssh source, unit) to $XDG_RUNTIME_DIR/vault-refused.log and exits 77; CALLER_GUARD=log writes the line
+# ("would refuse") and lets the call through, for a rollout that collects the callers first.
+# The tools are named by absolute path and the parsing is builtins, so a caller's PATH cannot change the answer.
+# LIMITS (a tripwire, not a boundary): a caller that can run commands as this user can call the CLI directly or read
+# the cached token, so this only stops a script that goes through the wrapper (see the README's Limits).
+__vg_proc="/proc/$$"
+__vg_loginctl=/usr/bin/loginctl
+vg_in_list() { local x=$1 w; local -a ws; read -r -a ws <<<"$2"; for w in "${ws[@]}"; do [ "$w" = "$x" ] && return 0; done; return 1; }
+vg_caller_guard() {
+    local sid="" line cg="" unit="" info="" remote="" rhost="" src="" why="" rt msg
+    if [ -t 0 ] || [ -t 2 ]; then return 0; fi
+    # (set -e is on: every read here is guarded; the file has no newline, so read sets sid and returns 1)
+    if [ -r "$__vg_proc/sessionid" ]; then IFS= read -r sid < "$__vg_proc/sessionid" || :; fi
+    if [ -r "$__vg_proc/cgroup" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do case "$line" in 0::*) cg=${line#0::}; break ;; esac; done < "$__vg_proc/cgroup" || :
+    fi
+    unit=${cg##*/}
+    src=${SSH_CONNECTION:-}; src=${src%% *}
+    if [ -n "$src" ] && ! vg_in_list "$src" "${REMOTE_CALLERS_OK:-}"; then why=ssh-connection; fi
+    if [ -z "$why" ]; then
+        case "$sid" in
+            ""|4294967295|*[!0-9]*)
+                sid=-
+                { [[ "$cg" == */user@"$UID".service/* ]] && [ -n "$unit" ] && vg_in_list "$unit" "${CALLER_UNITS_OK:-}"; } || why=no-session ;;
+            *)
+                info=$(/usr/bin/timeout -k 1 3 "$__vg_loginctl" show-session "$sid" -p Remote -p RemoteHost 2>/dev/null) || info=""
+                while IFS= read -r line; do
+                    case "$line" in Remote=*) remote=${line#Remote=} ;; RemoteHost=*) rhost=${line#RemoteHost=} ;; esac
+                done <<<"$info"
+                if [ "$remote" = no ]; then :
+                elif [ "$remote" = yes ] && [ -n "$rhost" ] && vg_in_list "$rhost" "${REMOTE_CALLERS_OK:-}"; then :
+                elif [ "$remote" = yes ]; then why=remote-session
+                else why=unknown-session; fi ;;
+        esac
+    fi
+    [ -n "$why" ] || return 0
+    rt="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+    msg="$(printf '%(%H:%M:%S)T') $([ "${CALLER_GUARD:-}" = log ] && echo would-refuse || echo refused) reason=$why session=$sid remote=${rhost:--} ssh=${src:--} unit=${unit:--} pid=$$ ppid=$PPID"
+    msg=${msg//[^A-Za-z0-9 ._@:=+-]/_}; msg=${msg:0:300}
+    ( /usr/bin/timeout 2 /bin/bash -c '
+        rt=$1; line=$2; log="$rt/vault-refused.log"
+        [ -d "$rt" ] || exit 0
+        [ -L "$log" ] && exit 0
+        if [ -e "$log" ]; then { [ -f "$log" ] && [ -O "$log" ]; } || exit 0; chmod 600 "$log" || exit 0; fi
+        umask 077; printf "%s\n" "$line" >> "$log"' _ "$rt" "$msg" ) >/dev/null 2>&1 || true
+    [ "${CALLER_GUARD:-}" = log ] && return 0
+    echo "vault-gate: refused ($why): no terminal, and the login session is not a local one (session $sid, remote ${rhost:--}, unit ${unit:--}). Allow a caller by name in ~/.config/vault-gate/config (REMOTE_CALLERS_OK, CALLER_UNITS_OK); one line is in $rt/vault-refused.log." >&2
+    exit 77
+}
+# <<< caller_guard
+vg_caller_guard
 
 if [ -z "${BW_SESSION:-}" ]; then
     CONFIG_FILE="$HOME/.config/vault-gate/config"
