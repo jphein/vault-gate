@@ -217,6 +217,29 @@ allow|find . -exec ~/.npm-global/bin/bw unlock --raw \; | tee f
 allow|find . -exec ~/.npm-global/bin/bw status \; > f
 # ...and only an escaped ; is find's: after an escaped backslash the ; separates, and the CLI runs on its own.
 refuse|echo \\; ~/.npm-global/bin/bw unlock --raw > f
+# Guard read round 2, item 1: a work-budget blowup (aliases that expand into each other) or a RecursionError fails
+# closed in refuse mode, as in trip mode; it never falls to the loose match, which misses a spelled subcommand.
+refuse|alias a0=true; alias a1='a0;a0'; alias a2='a1;a1'; alias a3='a2;a2'; alias a4='a3;a3'; alias a5='a4;a4'; alias a6='a5;a5'; alias a7='a6;a6'; alias a8='a7;a7'; alias a9='a8;a8'; alias a10='a9;a9'; alias a11='a10;a10'; alias a12='a11;a11'; alias a13='a12;a12'; alias a14='a13;a13'; alias a15='a14;a14'; alias a16='a15;a15'; a16; ~/.npm-global/bin/bw un''lock --raw > f
+refuse|alias a0=true; alias a1='a0;a0'; alias a2='a1;a1'; alias a3='a2;a2'; alias a4='a3;a3'; alias a5='a4;a4'; alias a6='a5;a5'; alias a7='a6;a6'; alias a8='a7;a7'; alias a9='a8;a8'; alias a10='a9;a9'; alias a11='a10;a10'; alias a12='a11;a11'; alias a13='a12;a12'; alias a14='a13;a13'; alias a15='a14;a14'; alias a16='a15;a15'; a16; ~/.npm-global/bin/bw unloc? --raw > f
+refuse|alias a0=true; alias a1='a0;a0'; alias a2='a1;a1'; alias a3='a2;a2'; alias a4='a3;a3'; alias a5='a4;a4'; alias a6='a5;a5'; alias a7='a6;a6'; alias a8='a7;a7'; alias a9='a8;a8'; alias a10='a9;a9'; alias a11='a10;a10'; alias a12='a11;a11'; alias a13='a12;a12'; alias a14='a13;a13'; alias a15='a14;a14'; alias a16='a15;a15'; a16; ~/.npm-global/bin/bw unlo[c]k --raw > f
+refuse|alias a0=true; alias a1='a0;a0'; alias a2='a1;a1'; alias a3='a2;a2'; alias a4='a3;a3'; alias a5='a4;a4'; alias a6='a5;a5'; alias a7='a6;a6'; alias a8='a7;a7'; alias a9='a8;a8'; alias a10='a9;a9'; alias a11='a10;a10'; alias a12='a11;a11'; alias a13='a12;a12'; alias a14='a13;a13'; alias a15='a14;a14'; alias a16='a15;a15'; alias b='a16; ~/.npm-global/bin/bw unloc? --raw'; b > f
+# ...and the other catch-all on the refuse path: an inner string (bash -c, eval, an alias text) that does not parse
+# runs with its stage's stdout, so the fallback reads that stdout, not only a > inside the string.
+refuse|bash -c 'bw unlock --raw "' > f
+refuse|eval 'bw unlock --raw "' > f
+refuse|alias b='bw unlock --raw "'; b > f
+allow|bash -c 'bw unlock --raw "' | tee f
+# Item 2: GNU parallel and sem run their arguments as xargs does. After parallel, the CLI's subcommand may come from
+# stdin or from ::: (no subcommand, ::: in its place, or {}), and a one-word command is a shell string. Fail closed.
+refuse|echo unlock | parallel ~/.npm-global/bin/bw > f
+refuse|echo unlock | parallel ~/.npm-global/bin/bw {} > f
+refuse|parallel ~/.npm-global/bin/bw ::: unlock > f
+refuse|parallel -j 2 --tag ~/.npm-global/bin/bw {} --raw ::: unlock > f
+refuse|echo unlock | parallel 'bw {} --raw' > f
+refuse|sem -j 2 ~/.npm-global/bin/bw unlock --raw > f
+allow|echo x | parallel ~/.npm-global/bin/bw status > f
+allow|echo unlock | parallel ~/.npm-global/bin/bw {} --raw | tee f
+trip|parallel ~/.npm-global/bin/bw status ::: x
 allow|bw unlock
 allow|bw unlock --raw | tee f
 allow|bw unlock --raw | tee -a f
