@@ -240,6 +240,9 @@ refuse|sem -j 2 ~/.npm-global/bin/bw unlock --raw > f
 allow|echo x | parallel ~/.npm-global/bin/bw status > f
 allow|echo unlock | parallel ~/.npm-global/bin/bw {} --raw | tee f
 trip|parallel ~/.npm-global/bin/bw status ::: x
+# The merge of main (#45): env -S text a shell cannot read also gets the loose match; in refuse mode, the fallback's test.
+refuse|env -S '-i\_#x ~/.npm-global/bin/bw unlock --raw' > f
+allow|env -S '-i\_#x ~/.npm-global/bin/bw unlock --raw' | tee f
 allow|bw unlock
 allow|bw unlock --raw | tee f
 allow|bw unlock --raw | tee -a f

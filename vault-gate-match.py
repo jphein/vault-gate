@@ -34,6 +34,7 @@ WRAPPERS = {
     "builtin": ("", set()), "time": ("fo", {"--format", "--output"}), "caffeinate": ("tw", set()), "command": ("", set()),
 }
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
+PARALLELS = ("parallel", "sem")   # GNU parallel: the subcommand may come from stdin or ::: (guard read r2 on PR 33)
 RESERVED = {"if", "then", "else", "elif", "fi", "while", "until", "do", "done", "{", "}", "!", "esac", "coproc"}
 NEVER_A_COMMAND = {"for", "select", "case", "function", "in"}   # the words after these name variables/patterns
 LOOSE = re.compile(r"(?<![/\w.-])bw(?=[\s;)|&]|$)|[\"']bw(?=[\s;)|&]|$)")   # the fail-closed fallback: bw as a word anywhere
@@ -331,6 +332,14 @@ def head_scan(words: list, lits: list, seen: frozenset = frozenset()):
             if base == "timeout" and i < len(words) and re.fullmatch(r"[0-9.]+[smhd]?", words[i]):
                 i += 1
             continue
+        if base in PARALLELS:                                     # GNU parallel and sem run their arguments, as xargs does;
+            texts = [a for a in words[i + 1:] if " " in a]        # a one-word command with blanks is a shell string.
+            if texts:                                             # No option grammar: the first CLI word after it is the run
+                yield ("inner", texts, words)
+            for k in range(i + 1, len(words)):
+                if is_bw(words[k]):
+                    yield ("bw", k, words); return
+            return
         if base in SHELLS:
             texts = shell_strings(words[i + 1:])
             if texts:
@@ -389,6 +398,7 @@ NOT_A_FILE = {"/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/1"
 UNLOCK_WORD = re.compile(r"\bunlock\b")
 
 
+CLI_ANY_PATH = re.compile(r"(?<![\w.-])bw(?=[\s;)|&\"']|$)")   # the CLI as a word, by any path (LOOSE skips /x/bw)
 LOOSE_SUPPLIED = re.compile(                                   # the CLI (by any path) with a subcommand the text
     r"(?<![\w.-])bw(?:\s+-\S+)*\s+[\"']?[$`]"                   # does not hold: an expansion where the subcommand
     r"|\bxargs\b[^;|&\n]*(?<![\w.-])bw(?=[\s;)|&\"']|$)"         # goes, or the CLI after xargs or find -exec in
@@ -520,16 +530,18 @@ def subcommand(words: list, i: int) -> str:
 def maybe_unlock(words: list, i: int) -> bool:
     """words[i] runs the CLI: may its subcommand be unlock? Yes when it is the literal word, and also (fail closed)
     when the text does not hold it: a word the shell expands, or xargs supplying words from its stdin (no subcommand
-    after the CLI, or a replace string such as -I X standing in for one)."""
+    after the CLI, or a replace string such as -I X standing in for one); GNU parallel and sem the same, and ::: too."""
     sub = subcommand(words, i)
     if sub == "unlock":
         return True
     if NOT_LITERAL.search(sub):
         return True
-    xargs = [k for k in range(i) if os.path.basename(words[k]) == "xargs"]
+    xargs = [k for k in range(i) if os.path.basename(words[k]) in ("xargs",) + PARALLELS]
     if xargs:
         if not sub:
             return True                                   # xargs appends its stdin words: the subcommand comes from there
+        if sub.startswith(":::") and os.path.basename(words[xargs[-1]]) in PARALLELS:
+            return True                                   # parallel bw ::: unlock: the words after ::: are appended
         if any(o.startswith("--replace") or (o.startswith("-") and not o.startswith("--") and re.search(r"[IiJ]", o[1:]))
                for o in words[xargs[-1] + 1:i]):
             return True                                   # -I X: each X in the command becomes a stdin word
@@ -559,7 +571,7 @@ def stage_refuses(raw: list, lits: list) -> bool:
                     return True
             continue
         if h[0] == "loose":                               # env -S text a shell cannot read: the fallback's test, on it
-            if LOOSE.search(h[1]) and (UNLOCK_WORD.search(h[1]) or LOOSE_SUPPLIED.search(h[1])):
+            if CLI_ANY_PATH.search(h[1]) and (UNLOCK_WORD.search(h[1]) or LOOSE_SUPPLIED.search(h[1])):
                 HAS_UNLOCK[0] = True
                 if out:
                     return True
@@ -734,7 +746,13 @@ def refuses(text: str) -> bool:
     try:
         hit = _trips(text)
         return hit or (top and HAS_UNLOCK[0] and SCOPED[0] and ANY_OUT[0])
+    except (Budget, RecursionError):                       # too much work or too deep: refuse, as trips() trips; never
+        if not top:                                        # the loose match, which misses a spelled subcommand
+            raise                                          # (guard read r2 on PR 33); an inner string: the top decides
+        return True
     except Exception:
+        if not top and OUT_FILE[0] and (UNLOCK_WORD.search(text) or LOOSE_SUPPLIED.search(text)):
+            return True                                    # an inner string that does not parse runs with its stage's stdout
         return unlock_loose(text)
     finally:
         MODE[0] = saved
