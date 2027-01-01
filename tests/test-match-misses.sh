@@ -201,6 +201,15 @@ trip|nice --adj 3 bw status
 trip|sudo --us root bw status
 pass|env --u bw echo hi
 pass|timeout --k 1 5 echo bw
+# an option whose value is only ever attached (=value) leaves the next word alone
+trip|xargs --rep bw status
+trip|xargs --repl bw status
+trip|xargs --e bw status
+trip|xargs --eo bw status
+trip|xargs --max-l bw status
+trip|xargs --max-line bw status
+trip|xargs --replace=X bw status
+pass|xargs --rep echo bw
 # operand letters the tables did not have
 trip|time -o out bw status
 trip|time -po out bw status

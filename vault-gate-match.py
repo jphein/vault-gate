@@ -30,7 +30,7 @@ WRAPPERS = {
     "doas": ("u", set()), "exec": ("a", set()), "env": ("uCSa", {"--unset", "--chdir", "--argv0"}),   # its -S: env_string()
     "nohup": ("", set()), "nice": ("n", {"--adjustment"}), "ionice": ("cnp", {"--class", "--classdata", "--pid"}),
     "timeout": ("ks", {"--kill-after", "--signal"}), "stdbuf": ("ioe", {"--input", "--output", "--error"}),
-    "xargs": ("InPdLsaE", {"--max-args", "--max-procs", "--delimiter", "--replace", "--max-lines", "--max-chars", "--arg-file", "--eof"}),
+    "xargs": ("InPdLsaE", {"--max-args", "--max-procs", "--delimiter", "--max-chars", "--arg-file"}),   # the others take =value only
     "builtin": ("", set()), "time": ("fo", {"--format", "--output"}), "caffeinate": ("tw", set()), "command": ("", set()),
 }
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
