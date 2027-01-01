@@ -71,9 +71,12 @@ fi
 
 # >>> caller_guard (Flow 20f65e3e): a caller with no terminal is refused unless its login session is local
 # Refused: a call with no terminal on stdin or stderr whose login session (the audit session id in /proc, looked up
-# with loginctl) is remote, is unknown, or is missing (a process a service manager started), unless the config names
-# it: REMOTE_CALLERS_OK (the session's RemoteHost, or the first field of SSH_CONNECTION) or CALLER_UNITS_OK (the unit
-# of a process in this user's service manager, read from /proc cgroup). Both lists are empty by default: default-deny.
+# with loginctl) is not a live local user session: remote, unknown, closing, or no user session at all (a process a
+# service manager started, which on newer systemd carries the manager's own session, Class=manager), unless the
+# config names it: REMOTE_CALLERS_OK (the session's RemoteHost, or the first field of SSH_CONNECTION) or
+# CALLER_UNITS_OK (a unit of this user's service manager). A listed unit counts only at its place in the tree
+# (/user.slice/user-UID.slice/user@UID.service/<slice>/<unit>, read from /proc cgroup), running in that cgroup, not
+# transient, and loaded from a unit file outside /run. Both lists are empty by default: default-deny.
 # SSH_CONNECTION can only add a refusal, never allow. Every refusal writes one line (time, reason, session id, remote
 # host, ssh source, unit) to $XDG_RUNTIME_DIR/vault-refused.log and exits 77; CALLER_GUARD=log writes the line
 # ("would refuse") and lets the call through, for a rollout that collects the callers first.
@@ -82,9 +85,23 @@ fi
 # the cached token, so this only stops a script that goes through the wrapper (see the README's Limits).
 __vg_proc="/proc/$$"
 __vg_loginctl=/usr/bin/loginctl
+__vg_systemctl=/usr/bin/systemctl
 vg_in_list() { local x=$1 w; local -a ws; read -r -a ws <<<"$2"; for w in "${ws[@]}"; do [ "$w" = "$x" ] && return 0; done; return 1; }
+# vg_unit_ok: the caller's unit is listed, sits exactly at user@UID.service/<slice>/<unit>, is the unit systemd runs in
+# that cgroup, is not transient, and was loaded from a unit file outside /run (a transient unit's file lives there).
+vg_unit_ok() {
+    local props k v cgp="" tr="" frag="" act=""
+    [[ "$cg" =~ ^/user\.slice/user-$UID\.slice/user@$UID\.service/[^/]+\.slice/[^/]+$ ]] || return 1
+    [ -n "$unit" ] && vg_in_list "$unit" "${CALLER_UNITS_OK:-}" || return 1
+    props=$(/usr/bin/timeout -k 1 3 "$__vg_systemctl" --user show -p ControlGroup -p Transient -p FragmentPath -p ActiveState -- "$unit" 2>/dev/null) || return 1
+    while IFS= read -r k; do
+        v=${k#*=}
+        case "$k" in ControlGroup=*) cgp=$v ;; Transient=*) tr=$v ;; FragmentPath=*) frag=$v ;; ActiveState=*) act=$v ;; esac
+    done <<<"$props"
+    [ "$cgp" = "$cg" ] && [ "$tr" = no ] && [ "$act" = active ] && [[ "$frag" == /* && "$frag" != /run/* ]]
+}
 vg_caller_guard() {
-    local sid="" line cg="" unit="" info="" remote="" rhost="" src="" why="" rt msg
+    local sid="" line cg="" unit="" info="" remote="" rhost="" class="" state="" src="" why="" rt msg
     if [ -t 0 ] || [ -t 2 ]; then return 0; fi
     # (set -e is on: every read here is guarded; the file has no newline, so read sets sid and returns 1)
     if [ -r "$__vg_proc/sessionid" ]; then IFS= read -r sid < "$__vg_proc/sessionid" || :; fi
@@ -98,16 +115,30 @@ vg_caller_guard() {
         case "$sid" in
             ""|4294967295|*[!0-9]*)
                 sid=-
-                { [[ "$cg" == */user@"$UID".service/* ]] && [ -n "$unit" ] && vg_in_list "$unit" "${CALLER_UNITS_OK:-}"; } || why=no-session ;;
+                vg_unit_ok || why=no-session ;;
             *)
-                info=$(/usr/bin/timeout -k 1 3 "$__vg_loginctl" show-session "$sid" -p Remote -p RemoteHost 2>/dev/null) || info=""
+                info=$(/usr/bin/timeout -k 1 3 "$__vg_loginctl" show-session "$sid" -p Remote -p RemoteHost -p Class -p State 2>/dev/null) || info=""
                 while IFS= read -r line; do
-                    case "$line" in Remote=*) remote=${line#Remote=} ;; RemoteHost=*) rhost=${line#RemoteHost=} ;; esac
+                    case "$line" in
+                        Remote=*) remote=${line#Remote=} ;; RemoteHost=*) rhost=${line#RemoteHost=} ;;
+                        Class=*) class=${line#Class=} ;; State=*) state=${line#State=} ;;
+                    esac
                 done <<<"$info"
-                if [ "$remote" = no ]; then :
-                elif [ "$remote" = yes ] && [ -n "$rhost" ] && vg_in_list "$rhost" "${REMOTE_CALLERS_OK:-}"; then :
-                elif [ "$remote" = yes ]; then why=remote-session
-                else why=unknown-session; fi ;;
+                case "$class" in
+                    user|user-early)
+                        if [ "$state" != active ] && [ "$state" != online ]; then why=closing-session
+                        elif [ "$remote" = no ]; then :
+                        elif [ "$remote" = yes ] && [ -n "$rhost" ] && vg_in_list "$rhost" "${REMOTE_CALLERS_OK:-}"; then :
+                        elif [ "$remote" = yes ]; then why=remote-session
+                        else why=unknown-session; fi ;;
+                    # a service manager's session, or one logind does not know: only a listed unit runs
+                    manager|manager-early|background|background-light|"")
+                        if [ "$remote" = yes ]; then why=remote-session
+                        elif vg_unit_ok; then :
+                        elif [ -n "$class" ]; then why=service-session
+                        else why=unknown-session; fi ;;
+                    *) why=unknown-session ;;
+                esac ;;
         esac
     fi
     [ -n "$why" ] || return 0

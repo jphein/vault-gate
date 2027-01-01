@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # caller guard of bw-wrapper.sh (Flow 20f65e3e): no vault, no real CLI, no real session read. Each case runs a COPY of
-# the wrapper in which exactly two lines differ: the /proc directory it reads (a fixture with sessionid and cgroup) and
-# the loginctl it asks (a fixture printing canned Remote/RemoteHost). The CLI is a stub that prints real-cli-ran.
+# the wrapper in which exactly three lines differ: the /proc directory it reads (a fixture with sessionid and cgroup),
+# the loginctl it asks (a fixture printing canned Remote/RemoteHost/Class/State) and the systemctl it asks about a
+# listed unit (a fixture printing canned ControlGroup/Transient/FragmentPath/ActiveState). The CLI is a stub that
+# prints real-cli-ran.
 #   tests/caller-guard.sh [wrapper]    (the argument is for tests/perturb-caller-guard.sh: a mutated copy)
 set -uo pipefail
 umask 022
@@ -13,15 +15,24 @@ printf '#!/bin/sh\necho real-cli-ran\n' > "$T/home/.npm-global/bin/bw"; chmod +x
 # fixture loginctl: prints $T/lc.out when it exists, else fails like an unknown session
 printf '#!/bin/sh\n[ -f "%s/lc.out" ] || { echo "Failed to get session: No session" >&2; exit 1; }\ncat "%s/lc.out"\n' "$T" "$T" > "$T/bin/loginctl"; chmod +x "$T/bin/loginctl"
 # a loginctl on the caller's PATH that always says local: the guard must never ask it
-printf '#!/bin/sh\nprintf "Remote=no\\nRemoteHost=\\n"\n' > "$T/pathbin/loginctl"; chmod +x "$T/pathbin/loginctl"
+printf '#!/bin/sh\nprintf "Remote=no\\nRemoteHost=\\nClass=user\\nState=active\\n"\n' > "$T/pathbin/loginctl"; chmod +x "$T/pathbin/loginctl"
+# fixture systemctl: records its arguments, prints $T/sc.out when it exists, else fails like an unknown unit
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s/sc.args"\n[ -f "%s/sc.out" ] || exit 1\ncat "%s/sc.out"\n' "$T" "$T" "$T" > "$T/bin/systemctl"; chmod +x "$T/bin/systemctl"
+# a systemctl on the caller's PATH that vouches for any unit: the guard must never ask it
+printf '#!/bin/sh\nprintf "ControlGroup=%%s\\nTransient=no\\nFragmentPath=/etc/x.service\\nActiveState=active\\n" "$(cat %s/cg.want 2>/dev/null)"\n' "$T" > "$T/pathbin/systemctl"; chmod +x "$T/pathbin/systemctl"
 W="$T/bw-wrapper.sh"
-sed -e 's|^__vg_proc="/proc/\$\$"$|__vg_proc="'"$T"'/proc"|' -e 's|^__vg_loginctl=/usr/bin/loginctl$|__vg_loginctl='"$T"'/bin/loginctl|' "$SRC" > "$W"
-[ "$(diff "$SRC" "$W" | grep -c '^[<>]')" = 4 ] && ok "the copy differs from the wrapper in exactly the two fixture lines" || bad "fixture copy: $(diff "$SRC" "$W" | grep -c '^[<>]') changed lines (want 4)"
+sed -e 's|^__vg_proc="/proc/\$\$"$|__vg_proc="'"$T"'/proc"|' -e 's|^__vg_loginctl=/usr/bin/loginctl$|__vg_loginctl='"$T"'/bin/loginctl|' \
+  -e 's|^__vg_systemctl=/usr/bin/systemctl$|__vg_systemctl='"$T"'/bin/systemctl|' "$SRC" > "$W"
+[ "$(diff "$SRC" "$W" | grep -c '^[<>]')" = 6 ] && ok "the copy differs from the wrapper in exactly the three fixture lines" || bad "fixture copy: $(diff "$SRC" "$W" | grep -c '^[<>]') changed lines (want 6)"
 
 U=$(id -u)
 sess()  { printf '%s' "$1" > "$T/proc/sessionid"; }                         # the audit session id (no newline, as in /proc)
 cgrp()  { printf '0::%s\n' "$1" > "$T/proc/cgroup"; }
-lc()    { if [ "$1" = none ]; then rm -f "$T/lc.out"; else printf 'Remote=%s\nRemoteHost=%s\n' "$1" "${2:-}" > "$T/lc.out"; fi; }
+# lc remote [host] [class] [state]: class and state default to a live local user session (user, active)
+lc()    { if [ "$1" = none ]; then rm -f "$T/lc.out"; else printf 'Remote=%s\nRemoteHost=%s\nClass=%s\nState=%s\n' "$1" "${2:-}" "${3:-user}" "${4:-active}" > "$T/lc.out"; fi; }
+# sc controlgroup transient fragmentpath activestate: what systemctl says of the caller's unit ("sc none": it fails)
+sc()    { rm -f "$T/sc.args"; if [ "$1" = none ]; then rm -f "$T/sc.out"; else printf 'ControlGroup=%s\nTransient=%s\nFragmentPath=%s\nActiveState=%s\n' "$1" "$2" "$3" "$4" > "$T/sc.out"; fi; }
+UFRAG=/etc/systemd/user/needle-loader.service
 conf()  { printf '%s\n' "$@" > "$T/home/.config/vault-gate/config"; }
 # run [env assignments...]: no terminal on any descriptor; prints rc|stdout; stderr to $T/err; the log read after
 run() { rm -f "$T/run/vault-refused.log"; local out rc
@@ -31,6 +42,7 @@ lines() { [ -f "$T/run/vault-refused.log" ] && wc -l < "$T/run/vault-refused.log
 logl()  { cat "$T/run/vault-refused.log" 2>/dev/null; }
 LOCALCG="/user.slice/user-$U.slice/session-7.scope"
 UNITCG="/user.slice/user-$U.slice/user@$U.service/app.slice/needle-loader.service"
+printf '%s' "$UNITCG" > "$T/cg.want"   # the PATH systemctl would vouch for exactly this unit
 
 # 1 a local login session, no terminal: runs, no line
 conf; sess 7; cgrp "$LOCALCG"; lc no
@@ -75,7 +87,9 @@ r=$(run); [ "$r" = "77|" ] && ok "a loginctl on the caller's PATH that says Remo
 lc none
 r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=unknown-session session=7 "* ]] && ok "a session loginctl does not know: refused (unknown-session)" || bad "unknown: $r $(logl)"
 printf 'Remote=maybe\n' > "$T/lc.out"
-r=$(run); [ "$r" = "77|" ] && ok "a Remote value that is neither yes nor no: refused" || bad "odd remote: $r"
+r=$(run); [ "$r" = "77|" ] && ok "a Remote value that is neither yes nor no (and no Class): refused" || bad "odd remote: $r"
+lc maybe "" user active
+r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=unknown-session "* ]] && ok "a user session whose Remote is neither yes nor no: refused (unknown-session)" || bad "odd remote, user class: $r $(logl)"
 # 12 remote=yes with an empty RemoteHost, and an empty word in the list: refused
 lc yes ""; conf 'REMOTE_CALLERS_OK=" "'
 r=$(run); [ "$r" = "77|" ] && ok "remote session with no RemoteHost, even with a blank list: refused" || bad "empty host: $r"
@@ -83,8 +97,9 @@ r=$(run); [ "$r" = "77|" ] && ok "remote session with no RemoteHost, even with a
 #    user's service manager does not count
 conf; sess 4294967295; cgrp "$UNITCG"; lc no
 r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=no-session session=- remote=- ssh=- unit=needle-loader.service "* ]] && ok "no login session, unit not listed: refused, the unit named in the line" || bad "no session: $r $(logl)"
-conf 'CALLER_UNITS_OK="other.service needle-loader.service"'
-r=$(run); [ "$r" = "0|real-cli-ran" ] && ok "no login session, unit in CALLER_UNITS_OK: runs" || bad "unit listed: $r"
+conf 'CALLER_UNITS_OK="other.service needle-loader.service"'; sc "$UNITCG" no "$UFRAG" active
+r=$(run); [ "$r" = "0|real-cli-ran" ] && [ "$(cat "$T/sc.args")" = "--user show -p ControlGroup -p Transient -p FragmentPath -p ActiveState -- needle-loader.service" ] \
+  && ok "no login session, unit in CALLER_UNITS_OK, systemd runs it there from a unit file: runs (asked by unit name after --)" || bad "unit listed: $r args=$(cat "$T/sc.args" 2>/dev/null)"
 cgrp "/system.slice/needle-loader.service"
 r=$(run); [ "$r" = "77|" ] && ok "the listed unit name outside user@$U.service: refused" || bad "system unit: $r"
 cgrp "/user.slice/user-$U.slice/user@$((U + 1)).service/app.slice/needle-loader.service"
@@ -120,4 +135,44 @@ conf; lc yes 10.9.9.9; printf '#!/bin/sh\ntouch %s/asked\n' "$T" > "$T/pathbin/s
 r=$(rm -f "$T/run/vault-refused.log"; env -i PATH="$T/pathbin:/usr/bin:/bin" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" /bin/bash "$W" status </dev/null 2>/dev/null; echo "rc=$?")
 [ "$r" = "rc=77" ] && [ ! -e "$T/asked" ] && ok "a refused call never reads the cached token" || bad "token read: $r asked=$([ -e "$T/asked" ] && echo yes)"
 rm -f "$T/pathbin/secret-tool"
+# 20 a listed unit counts only at its exact place, as the unit systemd runs there, not transient, from a unit file
+conf 'CALLER_UNITS_OK=needle-loader.service'; sess 4294967295
+u20() {   # label cgroup transient fragment active [proc-cgroup]
+  cgrp "${6:-$2}"; sc "$2" "$3" "$4" "$5"; r=$(run)
+  [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=no-session "* ]] && ok "listed unit, $1: refused" || bad "unit $1: $r $(logl)"; }
+u20 "one level deeper than user@UID.service/<slice>/<unit>" "/user.slice/user-$U.slice/user@$U.service/app.slice/x.service/needle-loader.service" no "$UFRAG" active
+u20 "directly under user@UID.service (no slice)" "/user.slice/user-$U.slice/user@$U.service/needle-loader.service" no "$UFRAG" active
+u20 "under a scope, not a slice" "/user.slice/user-$U.slice/user@$U.service/app.scope/needle-loader.service" no "$UFRAG" active
+u20 "transient (Transient=yes)" "$UNITCG" yes "$UFRAG" active
+u20 "loaded from /run (a transient unit file)" "$UNITCG" no "/run/user/$U/systemd/transient/needle-loader.service" active
+u20 "with no unit file" "$UNITCG" no "" active
+u20 "with a relative unit file path" "$UNITCG" no "needle-loader.service" active
+u20 "not active" "$UNITCG" no "$UFRAG" inactive
+u20 "whose running cgroup is elsewhere (the name reused in another slice)" "/user.slice/user-$U.slice/user@$U.service/session.slice/needle-loader.service" no "$UFRAG" active "$UNITCG"
+cgrp "$UNITCG"; sc none
+r=$(run); [ "$r" = "77|" ] && ok "listed unit, systemctl fails (the caller's PATH systemctl would vouch for it): refused" || bad "unit sc fails: $r"
+# 21 the session's class and state: Remote=no counts only for a live user session; a service manager's own session
+#    (Class=manager, as newer systemd gives a unit of user@UID.service) goes to the unit list
+sess 7; cgrp "$UNITCG"; sc "$UNITCG" no "$UFRAG" active; conf
+lc no "" manager active
+r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=service-session session=7 "* ]] && ok "Class=manager, Remote=no, unit not listed: refused (service-session)" || bad "manager unlisted: $r $(logl)"
+conf 'CALLER_UNITS_OK=needle-loader.service'
+r=$(run); [ "$r" = "0|real-cli-ran" ] && ok "Class=manager, unit listed and checked: runs" || bad "manager listed: $r $(logl)"
+sc "$UNITCG" yes "$UFRAG" active
+r=$(run); [ "$r" = "77|" ] && ok "Class=manager, listed unit but transient: refused" || bad "manager transient: $r"
+sc "$UNITCG" no "$UFRAG" active; lc yes 10.9.9.9 manager active
+r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=remote-session "* ]] && ok "Class=manager, Remote=yes, unit listed: refused (remote-session)" || bad "manager remote: $r $(logl)"
+conf; lc no "" background active
+r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=service-session "* ]] && ok "Class=background, Remote=no, unit not listed: refused (service-session)" || bad "background: $r $(logl)"
+cgrp "$LOCALCG"
+lc no "" user closing
+r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=closing-session "* ]] && ok "Class=user, State=closing, Remote=no: refused (closing-session)" || bad "closing: $r $(logl)"
+lc no "" user online
+r=$(run); [ "$r" = "0|real-cli-ran" ] && ok "Class=user, State=online, Remote=no: runs" || bad "online: $r $(logl)"
+lc no "" user-early active
+r=$(run); [ "$r" = "0|real-cli-ran" ] && ok "Class=user-early, State=active, Remote=no: runs" || bad "user-early: $r $(logl)"
+lc no "" greeter active
+r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=unknown-session "* ]] && ok "Class=greeter, Remote=no: refused (unknown-session)" || bad "greeter: $r $(logl)"
+printf 'Remote=no\nRemoteHost=\n' > "$T/lc.out"
+r=$(run); [ "$r" = "77|" ] && [[ "$(logl)" == *"reason=unknown-session "* ]] && ok "Remote=no with no Class line: refused (unknown-session)" || bad "no class: $r $(logl)"
 echo "$fails failure(s)"; [ "$fails" -eq 0 ]

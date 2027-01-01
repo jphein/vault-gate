@@ -387,10 +387,12 @@ rm -f "$T/.config/vault-gate/config"
 # guard lets them through wherever this suite runs (an ssh or service-started run is itself a caller it would refuse).
 # The guard's own cases are tests/caller-guard.sh.
 mkdir -p "$T/wproc"; printf 7 > "$T/wproc/sessionid"; printf '0::/user.slice/session-7.scope\n' > "$T/wproc/cgroup"
-printf '#!/bin/sh\nprintf "Remote=no\\nRemoteHost=\\n"\n' > "$T/wloginctl"; chmod +x "$T/wloginctl"
+printf '#!/bin/sh\nprintf "Remote=no\\nRemoteHost=\\nClass=user\\nState=active\\n"\n' > "$T/wloginctl"; chmod +x "$T/wloginctl"
+printf '#!/bin/sh\nexit 1\n' > "$T/wsystemctl"; chmod +x "$T/wsystemctl"   # a local session never asks it
 WR="$T/bw-wrapper.sh"
-sed -e 's|^__vg_proc="/proc/\$\$"$|__vg_proc="'"$T"'/wproc"|' -e 's|^__vg_loginctl=/usr/bin/loginctl$|__vg_loginctl='"$T"'/wloginctl|' "$R/bw-wrapper.sh" > "$WR"
-[ "$(diff "$R/bw-wrapper.sh" "$WR" | grep -c '^[<>]')" = 4 ] && ok "wrapper cases use a local-session copy (two fixture lines differ)" || bad "wrapper copy: not exactly two lines differ"
+sed -e 's|^__vg_proc="/proc/\$\$"$|__vg_proc="'"$T"'/wproc"|' -e 's|^__vg_loginctl=/usr/bin/loginctl$|__vg_loginctl='"$T"'/wloginctl|' \
+  -e 's|^__vg_systemctl=/usr/bin/systemctl$|__vg_systemctl='"$T"'/wsystemctl|' "$R/bw-wrapper.sh" > "$WR"
+[ "$(diff "$R/bw-wrapper.sh" "$WR" | grep -c '^[<>]')" = 6 ] && ok "wrapper cases use a local-session copy (three fixture lines differ)" || bad "wrapper copy: not exactly three lines differ"
 # the PATH wrapper says the same and exits 2, instead of exec'ing a CLI that is not there (HOME=$T has none)
 out=$(PATH="$T/bin:$PATH" HOME="$T" bash "$WR" status 2>&1); rc=$?
 [ $rc -eq 2 ] && grep -q "no vault on this host" <<<"$out" && ok "wrapper on a host with no CLI: exit 2, says why" || bad "wrapper no CLI: rc=$rc out=$out"

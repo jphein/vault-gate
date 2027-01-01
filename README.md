@@ -38,15 +38,17 @@ sudo apt install libsecret-tools
 ## Callers with no terminal (the wrapper's caller guard)
 
 A call with no terminal on stdin or stderr is refused (exit 77) unless its login session is a local one. The wrapper
-reads the audit session id from `/proc` and asks `loginctl` (by absolute path) whether that session is remote:
+reads the audit session id from `/proc` and asks `loginctl` (by absolute path) for that session's `Class`, `State` and
+`Remote`:
 
 | Caller | Default |
 |---|---|
 | a terminal on stdin or stderr | runs |
-| a local login session (`Remote=no`), no terminal | runs |
+| a live local user session (`Class=user`, `State` active or online, `Remote=no`), no terminal | runs |
+| a user session that is closing | refused |
 | a remote login session (`Remote=yes`), no terminal | refused, unless its `RemoteHost` is in `REMOTE_CALLERS_OK` |
-| no login session (a process a service manager started), no terminal | refused, unless its unit (from `/proc` cgroup, under this user's `user@UID.service`) is in `CALLER_UNITS_OK` |
-| a session `loginctl` does not know | refused |
+| no login session, or a service manager's own session (`Class=manager` or `background`, as newer systemd gives a unit of `user@UID.service`), no terminal | refused, unless its unit is in `CALLER_UNITS_OK` and checks out (below) |
+| a session `loginctl` does not know, or of any other class | refused |
 | `SSH_CONNECTION` set, its source not in `REMOTE_CALLERS_OK` | refused (this variable can only add a refusal) |
 
 ```bash
@@ -56,12 +58,21 @@ CALLER_UNITS_OK="nightly-report.service"
 CALLER_GUARD=log    # rollout: write the line, let the call through; any other value (or none) enforces
 ```
 
+A listed unit counts only when its `/proc` cgroup is exactly
+`/user.slice/user-UID.slice/user@UID.service/<name>.slice/<unit>` (this user's service manager, one slice, the unit),
+and `systemctl --user show` (by absolute path) says that unit runs in that same cgroup, is active, is not transient,
+and was loaded from a unit file outside `/run`. A unit someone starts on the fly (a transient unit) never counts.
+
 Each refusal writes one line to `$XDG_RUNTIME_DIR/vault-refused.log` (time, reason, session id, remote host, ssh
 source, unit). The settings come from the config file only, never from the caller's environment.
 
 **Limits.** This is a tripwire for scripted use, not a boundary: a caller that can run commands as this user can run the
-vault CLI directly or read the cached token, so it only stops a script that goes through the wrapper. Keep the two lists
-short. The wider fence for a remote caller is how its ssh key is allowed in on the vault host. Tests: `tests/caller-guard.sh` (fixture `/proc` and `loginctl`); mutants: `tests/perturb-caller-guard.sh`.
+vault CLI directly or read the cached token, so it only stops a script that goes through the wrapper. A terminal is
+not proof that a person is there: a script can give itself one (a pseudo-terminal), and then the guard lets it
+through. The unit check reads where the caller runs, and this user's own processes can change that. Keep the two
+lists short. The wider fence for a remote caller is how its ssh key is allowed in on the vault
+host. Tests: `tests/caller-guard.sh` (fixture `/proc`, `loginctl` and `systemctl`); mutants:
+`tests/perturb-caller-guard.sh`.
 
 ## Headless hosts (familiar) and the strict matcher (2026-11-06)
 
