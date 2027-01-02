@@ -20,7 +20,7 @@ OUT="${CHECKS_DIR:-$HOME/.local/state/checks}"
 RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 # >>> vg_config (the same text in every script that reads the config; tests/install.sh compares them)
 # vg_config FILE: KEY=value lines read as data. Nothing in the file is run or expanded; other lines and keys are
-# ignored; a desktop that is not a plain host name is dropped (it becomes an ssh argument).
+# ignored; a desktop or allowlist word that is not a plain host or unit name is dropped (a desktop becomes an ssh argument).
 vg_config() {
     local line key val word hosts owner mode
     [ -f "$1" ] && [ -r "$1" ] || return 0
@@ -28,7 +28,7 @@ vg_config() {
     read -r owner mode < <(stat -L -c '%u %a' -- "$1") && { [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ]; } \
         && (( (8#$mode & 8#022) == 0 )) || { echo "vault-gate: $1 ignored: not yours, or writable by others" >&2; return 0; }
     while IFS= read -r line || [ -n "$line" ]; do
-        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(STORAGE|LANE_HOST|REMOTE_DESKTOPS|REMOTE_DESKTOP|VAULT_EMAIL|VAULT_SERVER)=(.*)$ ]] || continue
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(STORAGE|LANE_HOST|REMOTE_DESKTOPS|REMOTE_DESKTOP|VAULT_EMAIL|VAULT_SERVER|REMOTE_CALLERS_OK|CALLER_UNITS_OK|CALLER_GUARD)=(.*)$ ]] || continue
         key="${BASH_REMATCH[2]}" val="${BASH_REMATCH[3]}"
         if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] || [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
             val="${BASH_REMATCH[1]}"
@@ -36,7 +36,7 @@ vg_config() {
             val="${val%%[[:space:]]#*}"
             val="${val%"${val##*[![:space:]]}"}"
         fi
-        if [[ "$key" == REMOTE_DESKTOP* ]]; then
+        if [[ "$key" == REMOTE_DESKTOP* || "$key" == *_OK ]]; then
             hosts=""
             while IFS= read -r -d ' ' word; do
                 [[ ! "$word" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*$ ]] || hosts+="${hosts:+ }$word"

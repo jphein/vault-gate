@@ -92,5 +92,16 @@ mut "wrapper: refusal exits 0"            $B 'the gate'"'"'s own unlock window d
     exit 2' 'the gate'"'"'s own unlock window do it." >&2
     exit 0'
 mut "wrapper: the message drops the tee form" $B 'Keep the terminal and copy the output with tee (unlock --raw | tee <file>), or' 'Keep the terminal, or'
+# the merge with #46: the caller guard runs first, then the unlock refusal (the guard's own mutants: perturb-caller-guard.sh)
+UB=$(sed -n '/^# An unlock whose stdout is a regular file/,/^fi$/p' "$R/$B")
+mut "the merge: the unlock refusal runs before the caller guard" $B "vg_caller_guard
+
+$UB" "$UB
+
+vg_caller_guard"
+mut "the merge: the caller guard not run"  $B '# <<< caller_guard
+vg_caller_guard
+' '# <<< caller_guard
+'
 echo "perturb-unlock-redirect: $n mutants, problems=$bad"
 exit $(( bad > 0 ))   # problems counts the FAIL rows; any FAIL exits 1 (a count past 255 would wrap)
