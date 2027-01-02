@@ -58,6 +58,21 @@ DESKTOPS_CAP=3
 [ "$MAX_WAIT" -le "$MAX_WAIT_CAP" ] || { echo "VAULT: VAULT_GATE_MAX_WAIT=$MAX_WAIT is held to $MAX_WAIT_CAP s: the hook's timeout allows no more." >&2; MAX_WAIT=$MAX_WAIT_CAP; }
 [ "$STATUS_TIMEOUT" -le "$STATUS_TIMEOUT_CAP" ] || { echo "VAULT: VAULT_GATE_STATUS_TIMEOUT=$STATUS_TIMEOUT is held to $STATUS_TIMEOUT_CAP s: the hook's timeout allows no more." >&2; STATUS_TIMEOUT=$STATUS_TIMEOUT_CAP; }
 # <<< vg_caps
+# >>> vg_steps (vault-gate #40): the steps that ran with no bound, each with one now, fixed (no override), counted in
+# install.sh's HOOK_WAIT_BOUND. A step cut at its bound fails CLOSED (tests/bounds.sh holds each one under a stub):
+# the first keyring lookup: a cut lookup is no token, never the part of a value it printed
+READ_BOUND=3
+# a pre-wait clear of a stale token: its keyring calls end by this deadline; a cut call, or its lock not taken, BLOCKS
+CLEAR_BOUND=5
+# loginctl (the seat0 check), every call by this deadline: a cut check is "no desktop here" (the headless path)
+SEATS_BOUND=3
+# one desktop probe over ssh, the connect included: a cut probe skips that desktop
+PROBE_BOUND=6
+# opening the window over ssh, the connect included: a cut open BLOCKS
+OPEN_BOUND=8
+# ask add: a cut call leaves the card unfiled, logged with its status
+ASK_BOUND=8
+# <<< vg_steps
 # Seconds from a clock that only moves forward (/proc/uptime), so a wall-clock step cannot stretch or cut the wait;
 # date +%s only where uptime is missing. VAULT_GATE_UPTIME: another file, for tests.
 UPTIME_FILE="${VAULT_GATE_UPTIME:-/proc/uptime}"
@@ -180,12 +195,16 @@ TOKENLOCK="$RUNTIME_DIR/vault-gate.tokenlock"   # flock: token clear (here) vs t
 
 # --- Storage helpers ---
 
-token_read() {   # token_read [secs]: with secs, the keyring lookup is bounded to that many seconds (the wait loop)
+token_read() {   # token_read <secs>: the keyring lookup is bounded to that many seconds (READ_BOUND first, LEFT in the wait)
     if [ "$STORAGE" = "keyring" ]; then
-        local val
-        if [ -n "${1:-}" ]; then val=$(timeout -k 1 "$1" secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)
-        else val=$(secret-tool lookup service vault-gate account bw-session 2>/dev/null || true); fi
-        if [ -n "$val" ]; then echo "$val"; return; fi
+        local val rc
+        val=$(timeout -k 1 "$1" secret-tool lookup service vault-gate account bw-session 2>/dev/null); rc=$?
+        # Only a lookup that ended by itself with 0 gives a value. A cut one (124, or 137 after the kill) is no token:
+        # whatever it printed before the cut is never used, and the file fallback is not read in its place (#40).
+        case "$rc" in
+            124|137) echo "VAULT: the keyring lookup did not answer within ${1}s: treated as no token." >&2; return 0 ;;
+            0) if [ -n "$val" ]; then echo "$val"; return; fi ;;
+        esac
         # vault-unlock.sh may have fallen back to file if keyring write failed
         [ -f "$SESSION_FILE" ] && cat "$SESSION_FILE" || true
     else
@@ -219,14 +238,22 @@ token_clear() {   # clear ONLY the value we found stale, under the lock the publ
     local stale="$1"   # token_clear <token> [deadline]: with the wait's deadline, each keyring call is bounded by the
     # time left WHEN IT STARTS (now_left after the lock, and again before the clear): one reading taken before the
     # lock let a 5 s lock wait and a slow lookup each reuse it, about LEFT + 7 s past the deadline (xreview r1, #38)
+    # Exit status (#40): 0 = done (cleared, or nothing of ours to clear); 75 = the lock was not taken in time; 3 = a
+    # keyring call was cut at the deadline. Either failure means the token may still be there: the pre-wait caller
+    # BLOCKS on it, never goes on as if it were cleared; the wait loop just polls again.
     (
-        flock -w 5 8 || exit 0
-        local bound=()
+        flock -w 5 8 || exit 75
+        local bound=() cur rc
         [ -z "${2:-}" ] || { DEADLINE="$2"; now_left; bound=(timeout -k 1 "$LEFT"); }   # recompute: after the lock
         # clear only the backend(s) that actually hold the stale value: a fresh token in the other one survives
-        if [ "$STORAGE" = "keyring" ] && [ "$("${bound[@]}" secret-tool lookup service vault-gate account bw-session 2>/dev/null || true)" = "$stale" ]; then
-            [ -z "${2:-}" ] || { now_left; bound=(timeout -k 1 "$LEFT"); }   # recompute: before the clear
-            "${bound[@]}" secret-tool clear service vault-gate account bw-session 2>/dev/null || true
+        if [ "$STORAGE" = "keyring" ]; then
+            cur=$("${bound[@]}" secret-tool lookup service vault-gate account bw-session 2>/dev/null); rc=$?
+            case "$rc" in 124|137) exit 3 ;; esac
+            if [ "$rc" = 0 ] && [ "$cur" = "$stale" ]; then
+                [ -z "${2:-}" ] || { now_left; bound=(timeout -k 1 "$LEFT"); }   # recompute: before the clear
+                "${bound[@]}" secret-tool clear service vault-gate account bw-session 2>/dev/null; rc=$?
+                case "$rc" in 124|137) exit 3 ;; esac
+            fi
         fi
         if [ -f "$SESSION_FILE" ] && [ "$(cat "$SESSION_FILE")" = "$stale" ]; then
             rm -f "$SESSION_FILE"
@@ -236,7 +263,7 @@ token_clear() {   # clear ONLY the value we found stale, under the lock the publ
 
 # --- Check if vault is already unlocked ---
 
-TOKEN=$(token_read)
+TOKEN=$(token_read "$READ_BOUND")
 if [ -n "$TOKEN" ]; then
     STATUS=$(cli_status "$STATUS_TIMEOUT" "$TOKEN")
     [ -n "$STATUS" ] || STATUS=unknown
@@ -253,7 +280,12 @@ if [ -n "$TOKEN" ]; then
                 echo "DRY-RUN: bw says $STATUS for the cached token; a real run would clear it. Nothing touched." >&2
                 exit 0
             fi
-            token_clear "$TOKEN"
+            # bounded (#40): the keyring calls end by CLEAR_BOUND from here; a cut call or a lock not taken BLOCKS
+            DEADLINE=""; now_left
+            if ! token_clear "$TOKEN" "$((NOW + CLEAR_BOUND))"; then
+                echo "BLOCKED: vault-gate could not clear the stale cached token within ${CLEAR_BOUND}s (the keyring or its lock did not answer); no unlock window was opened. Try the bw command again." >&2
+                exit 2
+            fi
             case "$STATUS" in
                 locked|unauthenticated) echo "VAULT: Cached token is $STATUS, need fresh unlock." >&2 ;;
                 *) echo "VAULT: could not verify the cached token (bw status: $STATUS); cleared it, need fresh unlock." >&2 ;;
@@ -312,14 +344,26 @@ else
     # A desktop THIS host shows = a seat0 graphical session of this user (loginctl). "Is gnome-shell running" was
     # the wrong test: familiar runs a HEADLESS gnome-shell (wayland-lane2, for the lane browsers), so the window
     # opened on a display nobody looks at and every lane waited out MAX_WAIT (2026-11-06, four lanes x 120 s).
-    local_session=""
-    for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
-        info=$(loginctl show-session "$s" -p Name -p Seat -p Type -p Active 2>/dev/null)
+    # Bounded (#40): every loginctl call ends by SEATS_BOUND from here. A cut call, or the deadline passing between
+    # calls, is "no desktop here": the headless path below (a window over ssh and a card), never a local window.
+    local_session=""; seats_cut=""
+    DEADLINE=""; now_left; DEADLINE=$((NOW + SEATS_BOUND)); now_left
+    seats=$(timeout -k 1 "$LEFT" loginctl list-sessions --no-legend 2>/dev/null); rc=$?
+    case "$rc" in 124|137) seats=""; seats_cut=1 ;; esac
+    for s in $(awk '{print $1}' <<<"$seats"); do
+        now_left; [ "$NOW" -lt "$DEADLINE" ] || { seats_cut=1; break; }
+        info=$(timeout -k 1 "$LEFT" loginctl show-session "$s" -p Name -p Seat -p Type -p Active 2>/dev/null); rc=$?
+        case "$rc" in 124|137) seats_cut=1; break ;; esac
         [ "$(sed -n 's/^Name=//p' <<<"$info")" = "$USER" ] || continue
         [ "$(sed -n 's/^Seat=//p' <<<"$info")" = "seat0" ] || continue
         [ "$(sed -n 's/^Active=//p' <<<"$info")" = "yes" ] || continue
         case "$(sed -n 's/^Type=//p' <<<"$info")" in wayland|x11) local_session="$s"; break ;; esac
     done
+    DEADLINE=""
+    if [ -n "$seats_cut" ]; then
+        local_session=""
+        echo "VAULT: loginctl did not answer within ${SEATS_BOUND}s: treated as no desktop here (the headless path)." >&2
+    fi
 
     if [ -z "$local_session" ]; then
         # Headless: run the unlock here in tmux (vault-unlock.sh: retries, keyring, status file) and open a window
@@ -329,7 +373,9 @@ else
         pick_desktop() {   # the unlocked desktop with the most recent input; else the first reachable; else none
             local h best="" best_idle="" out idle locked
             for h in "${DESKTOPS[@]}"; do
-                out=$("$SSH" -o BatchMode=yes -o ConnectTimeout=4 "$h" 'gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null; gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive 2>/dev/null' 2>/dev/null) || continue
+                # bounded as a whole (#40): ConnectTimeout covers only the connect; a cut probe skips this desktop
+                out=$(timeout -k 1 "$PROBE_BOUND" "$SSH" -o BatchMode=yes -o ConnectTimeout=4 "$h" 'gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null; gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive 2>/dev/null' 2>/dev/null) \
+                    || { rc=$?; case "$rc" in 124|137) echo "VAULT: $h did not answer the desktop probe within ${PROBE_BOUND}s; skipped." >&2 ;; esac; continue; }
                 idle=$(sed -n 's/.*uint64 \([0-9][0-9]*\).*/\1/p' <<<"$out" | head -1); locked=$(grep -oE '\((true|false),\)' <<<"$out" | grep -oE 'true|false')
                 [ -n "$idle" ] || idle=999999999; [ "$locked" = true ] && idle=$((idle + 1000000000))   # a locked screen loses to any unlocked one
                 if [ -z "$best" ] || [ "$idle" -lt "$best_idle" ]; then best="$h"; best_idle="$idle"; fi
@@ -360,7 +406,8 @@ else
             tmux kill-session -t vault-unlock 2>/dev/null || true
             tmux new-session -d -s vault-unlock "/bin/bash -p '$UNLOCK_SCRIPT'"
         fi
-        if ! "$SSH" -o BatchMode=yes -o ConnectTimeout=6 "$desk" "$open_cmd" >/dev/null 2>&1; then
+        # bounded as a whole (#40): a cut open BLOCKS, as a failed one does
+        if ! timeout -k 1 "$OPEN_BOUND" "$SSH" -o BatchMode=yes -o ConnectTimeout=6 "$desk" "$open_cmd" >/dev/null 2>&1; then
             rm -rf "$LOCK"
             echo "BLOCKED: could not open the unlock window on $desk. Unlock from a terminal: ssh -t $(hostname) tmux attach -t vault-unlock" >&2
             exit 2
@@ -371,15 +418,17 @@ else
             # The actor is mandatory for the gateway (exit 22 without it; 2026-11-11 01:33 the card stayed "unfiled" and
             # nothing said why). `ask add` has no --who flag (only done/no/snooze do): the actor goes in $ASK_WHO
             # (2026-11-14 07:4x: every unlock card on familiar went unfiled with a usage error since 11-11). A repeat merges into the open vault:unlock card by key, so this is idempotent.
-            out=$(ASK_WHO=vault-gate ask add --key vault:unlock --title "Unlock the password vault on $(hostname)" \
+            # bounded (#40): a cut call leaves the card unfiled, and its status goes to the log with the gateway's words
+            out=$(ASK_WHO=vault-gate timeout -k 1 "$ASK_BOUND" ask add --key vault:unlock --title "Unlock the password vault on $(hostname)" \
                 --action "do: type your master password in the 'Vault Unlock ($(hostname))' window on $desk" \
                 --minutes 1 --due "$(date +%F)" --lane admin --owner vault-gate \
                 --why "agent jobs on $(hostname) wait for the vault; every retry is refused until it is unlocked" \
-                --close "file:$SESSION_FILE" 2>&1) && card=$(grep -oE '\b[0-9a-f]{12}\b' <<<"$out" | head -1)
+                --close "file:$SESSION_FILE" 2>&1); arc=$?
+            [ "$arc" -ne 0 ] || card=$(grep -oE '\b[0-9a-f]{12}\b' <<<"$out" | head -1)
             if [ -z "$card" ] || [ "$card" = unfiled ]; then   # card=unfiled is the preset, so test both
                 card=unfiled
                 # the gateway's own words go to the log, so an unfiled card is never silent again
-                { printf '%s\n' "[$(date -Iseconds)] card unfiled: ask add said: $(tr -d '\000-\011\013-\037\177' <<<"$out" | tr '\n' ' ' | cut -c1-300)"; } >> "$LOG" 2>/dev/null || true
+                { printf '%s\n' "[$(date -Iseconds)] card unfiled: ask add said: $(tr -d '\000-\011\013-\037\177' <<<"$out" | tr '\n' ' ' | cut -c1-300) (rc $arc)"; } >> "$LOG" 2>/dev/null || true
             fi
         fi
         printf '%s' "$card" > "$LOCK/card"

@@ -288,8 +288,11 @@ out=$(run env VAULT_GATE_MAX_WAIT=01); rc=$?
 [ $rc -eq 2 ] && grep -q "timed out after 1s" <<<"$out" && ! grep -q "not a whole number" <<<"$out" \
   && ok "MAX_WAIT '01' is 1 s (base 10)" || bad "MAX_WAIT 01: rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 # The rest of a poll is bounded too: a stale token whose keyring clear hangs (10 s), and a status call that takes 10 s.
-# Before the wait they run unbounded, as before (the clear once: 10 s; the status call twice: 20 s), so the limits
-# are that plus 3 + 1 s and a little: 17 and 27. Unbounded in the wait they would add 10 s more.
+# Before the wait the status call runs unbounded, as before (twice: 20 s), so its limit is that plus 3 + 1 s and a
+# little: 27; unbounded in the wait it would add 10 s more. The clear before the wait is bounded since #40 (CLEAR_BOUND
+# 5, + 2 x (1+1) for the call crossing it and the one after: 9 s, as install.sh derives) and a cut clear fails closed,
+# so the hanging clear now ends there, BLOCKED with no window (tests/bounds.sh rows 2-3); the clear in the wait is
+# bounded by the time left (the row after this loop).
 mkdir -p "$T/hangclear" "$T/slowcli"
 printf '#!/bin/sh\ncase "$1" in lookup) echo stale-tok; exit 0 ;; clear) sleep 10; exit 0 ;; store) cat >/dev/null; exit 1 ;; esac\nexit 1\n' > "$T/hangclear/secret-tool"
 printf '#!/bin/sh\ncase "$1" in lookup) echo stale-tok; exit 0 ;; clear) exit 0 ;; store) cat >/dev/null; exit 1 ;; esac\nexit 1\n' > "$T/slowcli/secret-tool"
@@ -297,11 +300,11 @@ printf '#!/bin/sh\nsleep 10\necho %s\n' "'{\"status\":\"locked\"}'" > "$T/slowcl
 chmod +x "$T/hangclear/secret-tool" "$T/slowcli/secret-tool" "$T/slowcli/bw"
 for c in hangclear slowcli; do
   rm -rf "$T/run/vault-gate.remote-open" "$T/run/bw-unlock-status"; rm -f "$T/run/bw-session-token"
-  if [ "$c" = slowcli ]; then bwx="$T/slowcli/bw"; lim=27; else bwx="$T/bin/bw"; lim=17; fi
+  if [ "$c" = slowcli ]; then bwx="$T/slowcli/bw"; lim=27; want="timed out after 3s"; else bwx="$T/bin/bw"; lim=9; want="could not clear the stale cached token within 5s"; fi
   s0=$(date +%s); out=$(run env PATH="$T/$c:$T/bin:$PATH" VAULT_GATE_BW="$bwx" VAULT_GATE_MAX_WAIT=3); rc=$?; el=$(( $(date +%s) - s0 ))
-  [ $rc -eq 2 ] && grep -q "timed out after 3s" <<<"$out" && [ "$el" -le "$lim" ] \
-    && ok "a poll's $c is bounded by the time left: MAX_WAIT=3, ended in ${el}s" \
-    || bad "a poll's $c ran past the deadline: took ${el}s (limit $lim) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+  [ $rc -eq 2 ] && grep -q "$want" <<<"$out" && [ "$el" -le "$lim" ] \
+    && ok "a poll's $c is bounded: MAX_WAIT=3, ended in ${el}s ($want)" \
+    || bad "a poll's $c ran past its bound or said the wrong thing: took ${el}s (limit $lim) rc=$rc out=$(tail -n 2 <<<"$out" | tr '\n' ' ')"
 done
 # The stale-token clear in the wait is bounded by the time left when EACH of its keyring calls starts, not by one
 # reading taken before its lock (xreview r1 on #38): a lock wait (up to 5 s) and a slow lookup that still finds the
@@ -834,6 +837,10 @@ out=$(PATH="$T/bin:$PATH" HOME="$T" XDG_RUNTIME_DIR="$T/run" BW_SESSION=x VAULT_
 # vault-unlock-inline.sh (the no-tmux fallback): its own file, every case through a pty
 bash "$R/tests/unlock-inline.sh" > "$T/unlock-inline.out" 2>&1 && ok "unlock-inline: $(grep -c '^ok:' "$T/unlock-inline.out") cases ALL PASS (tests/unlock-inline.sh)" \
   || { bad "unlock-inline: $(grep -c '^FAIL' "$T/unlock-inline.out") failing (tests/unlock-inline.sh)"; grep '^FAIL' "$T/unlock-inline.out" | head -5; }
+
+# every step bounded, and a cut step fails closed (vault-gate #40): its own file, one stub held per row
+bash "$R/tests/bounds.sh" > "$T/bounds.out" 2>&1 && ok "bounds: $(grep -c '^ok:' "$T/bounds.out") cases ALL PASS (tests/bounds.sh)" \
+  || { bad "bounds: $(grep -c '^FAIL' "$T/bounds.out") failing (tests/bounds.sh)"; grep '^FAIL' "$T/bounds.out" | head -12; }
 
 # the wrapper's caller guard (Flow 20f65e3e): its own file, fixture /proc and loginctl, a stub CLI
 bash "$R/tests/caller-guard.sh" > "$T/caller-guard.out" 2>&1 && ok "caller guard: $(grep -c '^ok:' "$T/caller-guard.out") cases ALL PASS (tests/caller-guard.sh)" \
